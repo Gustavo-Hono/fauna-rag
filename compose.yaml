@@ -1,0 +1,63 @@
+services:
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-fauna_rag}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-fauna_rag_dev_password}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-fauna_rag}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-fauna_rag_dev_password}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:-fauna-rag}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        /usr/bin/mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+        /usr/bin/mc mb --ignore-existing "local/$${STORAGE_BUCKET}"
+        /usr/bin/mc version enable "local/$${STORAGE_BUCKET}"
+        /usr/bin/mc anonymous set none "local/$${STORAGE_BUCKET}"
+        /usr/bin/mc version info "local/$${STORAGE_BUCKET}"
+    restart: "no"
+
+  postgres:
+    image: pgvector/pgvector:0.8.5-pg17-bookworm
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fauna_rag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fauna_rag_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-fauna_rag}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init/001-enable-vector.sql:/docker-entrypoint-initdb.d/001-enable-vector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  minio-data:
+  postgres-data:

@@ -1,0 +1,12 @@
+sources:
+  - id: icmbio-livro-vermelho
+    name: Livro Vermelho da Fauna Brasileira Ameaçada de Extinção 2018
+    publisher: ICMBio
+    category: livro-vermelho
+    allowed_domains:
+      - www.gov.br
+    start_urls:
+      - https://www.gov.br/icmbio/pt-br/centrais-de-conteudo/publicacoes/publicacoes-diversas/livro-vermelho/livro-vermelho-da-fauna-brasileira-ameacada-de-extincao-2018
+    accepted_document_types:
+      - pdf
+    browser_fallback: true

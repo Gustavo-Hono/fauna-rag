@@ -1,0 +1,46 @@
+[project]
+name = "fauna-rag"
+version = "0.1.0"
+description = "FaunaRAG Brasil workspace"
+requires-python = ">=3.12"
+dependencies = ["fauna-rag-scraper"]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.400,<2",
+    "pytest>=8.3,<9",
+    "ruff>=0.11,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+fauna-rag-scraper = { workspace = true }
+
+[tool.uv.workspace]
+members = ["scraper"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["scraper/src", "scraper/tests"]
+extend-exclude = [".uv-cache", ".pytest-tmp", "data/test-runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"scraper/tests/**" = ["S101"]
+
+[tool.pyright]
+include = ["scraper/src", "scraper/tests"]
+exclude = ["**/__pycache__", ".venv"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["scraper/tests"]

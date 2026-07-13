@@ -1,0 +1,69 @@
+# Secrets and local configuration
+credentials/*
+!credentials/.gitkeep
+*.service-account.json
+gcp-key*.json
+.env
+.env.*
+!.env.example
+
+# Runtime data
+data/*
+!data/.gitkeep
+!data/discoveries/
+data/discoveries/*
+!data/discoveries/.gitkeep
+!data/manifests/
+data/manifests/*
+!data/manifests/.gitkeep
+!data/local-cache/
+data/local-cache/*
+!data/local-cache/.gitkeep
+!data/test-runs/
+data/test-runs/*
+!data/test-runs/.gitkeep
+
+# Python caches and build artefacts
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+site/
+htmlcov/
+coverage/
+.coverage
+.coverage.*
+.pytest_cache/
+.pytest-tmp*/
+.ruff_cache/
+.mypy_cache/
+.pytype/
+.tox/
+.nox/
+.pyre/
+.venv/
+.uv-cache/
+pip-wheel-metadata/
+
+# JavaScript / frontend artefacts
+node_modules/
+
+# IDE and editor state
+.idea/
+*.iml
+.vscode/
+.fleet/
+*.swp
+*.swo
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# OS junk
+.DS_Store
+Thumbs.db
