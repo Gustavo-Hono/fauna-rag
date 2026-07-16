@@ -105,17 +105,36 @@ class DiscoveryService:
 
         documents: list[DiscoveredDocument] = []
         seen_pdf_urls: set[str] = set()
+        source_pdf_urls = [set[str]() for _source in sources]
         for outcome in sorted(outcomes, key=lambda item: (item.source_order, item.url_order)):
             for document in sorted(outcome.documents, key=lambda item: item.pdf_url):
+                source_pdf_urls[outcome.source_order].add(document.pdf_url)
                 if document.pdf_url not in seen_pdf_urls:
                     seen_pdf_urls.add(document.pdf_url)
                     documents.append(document)
 
+        incomplete_sources: list[str] = []
+        for source_order, source in enumerate(sources):
+            expected_minimum = source.expected_min_documents
+            document_count = len(source_pdf_urls[source_order])
+            if expected_minimum is None or document_count >= expected_minimum:
+                continue
+            incomplete_sources.append(source.id)
+            log_event(
+                self._logger,
+                logging.ERROR,
+                "discovery_source_incomplete",
+                run_id=self._run_id,
+                source_id=source.id,
+                document_count=document_count,
+                expected_min_documents=expected_minimum,
+            )
         return DiscoveryRun(
             documents=tuple(documents),
             processed_pages=sum(outcome.processed for outcome in outcomes),
             failed_pages=sum(not outcome.processed for outcome in outcomes),
             browser_fallbacks=sum(outcome.used_browser for outcome in outcomes),
+            incomplete_sources=tuple(incomplete_sources),
         )
 
     async def _discover_page(
@@ -167,7 +186,7 @@ class DiscoveryService:
                     source=source,
                     discovered_at=discovered_at,
                 )
-                if documents or not requires_javascript(validated_static.body):
+                if not requires_javascript(validated_static.body):
                     return self._successful_outcome(
                         source,
                         source_order,
@@ -181,7 +200,7 @@ class DiscoveryService:
                         source,
                         source_order,
                         url_order,
-                        [],
+                        documents,
                         used_browser=False,
                     )
 
@@ -223,11 +242,15 @@ class DiscoveryService:
                     source=source,
                     discovered_at=discovered_at,
                 )
+                documents_by_url = {document.pdf_url: document for document in documents}
+                documents_by_url.update(
+                    {document.pdf_url: document for document in rendered_documents}
+                )
                 return self._successful_outcome(
                     source,
                     source_order,
                     url_order,
-                    rendered_documents,
+                    list(documents_by_url.values()),
                     used_browser=True,
                 )
             except asyncio.CancelledError:

@@ -85,14 +85,32 @@ class ScraplingStaticFetcher:
         async def operation() -> PageResponse:
             from scrapling.fetchers import AsyncFetcher
 
-            page = await AsyncFetcher.get(
-                url,
-                timeout=timeout_seconds,
-                retries=1,  # Scrapling 0.4.10: uma tentativa total, sem retry interno.
-                follow_redirects=False,
-                stealthy_headers=True,
-            )
-            return _scrapling_response(page)
+            current_url = require_allowed_url(url, allowed_domains)
+            for redirect_count in range(_MAX_REDIRECTS + 1):
+                page = await AsyncFetcher.get(
+                    current_url,
+                    timeout=timeout_seconds,
+                    retries=1,  # Scrapling 0.4.10: uma tentativa total, sem retry interno.
+                    follow_redirects=False,
+                    stealthy_headers=True,
+                )
+                response = _scrapling_response(page)
+                response_url = require_allowed_url(response.final_url, allowed_domains)
+                validated_response = PageResponse(
+                    body=response.body,
+                    final_url=response_url,
+                    status_code=response.status_code,
+                    headers=response.headers,
+                )
+                if response.status_code not in _REDIRECT_STATUS:
+                    return validated_response
+                current_url = _redirect_target_from_values(
+                    base_url=response_url,
+                    headers=response.headers,
+                    allowed_domains=allowed_domains,
+                    redirect_count=redirect_count,
+                )
+            raise FetchError("fluxo de redirecionamento inválido")
 
         return await _with_retries(
             operation,
@@ -131,13 +149,26 @@ class PatchrightBrowserFetcher:
                 context = await browser.new_context(service_workers="block")
                 try:
                     page = await context.new_page()
+                    navigation_final_url: str | None = None
 
                     async def handle_route(route: Route) -> None:
-                        await _route_browser_request(
+                        nonlocal navigation_final_url
+                        final_url = await _route_browser_request(
                             route,
                             allowed_domains=allowed_domains,
                             timeout_seconds=timeout_seconds,
                         )
+                        is_navigation_request = getattr(
+                            route.request,
+                            "is_navigation_request",
+                            None,
+                        )
+                        if (
+                            final_url is not None
+                            and callable(is_navigation_request)
+                            and is_navigation_request()
+                        ):
+                            navigation_final_url = final_url
 
                     await page.route("**/*", handle_route)
                     response = await page.goto(
@@ -157,7 +188,10 @@ class PatchrightBrowserFetcher:
                     status = response.status if response is not None else 0
                     return PageResponse(
                         body=body,
-                        final_url=page.url,
+                        final_url=require_allowed_url(
+                            navigation_final_url or page.url,
+                            allowed_domains,
+                        ),
                         status_code=status,
                         headers={str(key): str(value) for key, value in headers.items()},
                     )
@@ -300,12 +334,27 @@ def _redirect_target(
     allowed_domains: list[str],
     redirect_count: int,
 ) -> str:
+    return _redirect_target_from_values(
+        base_url=str(response.url),
+        headers=response.headers,
+        allowed_domains=allowed_domains,
+        redirect_count=redirect_count,
+    )
+
+
+def _redirect_target_from_values(
+    *,
+    base_url: str,
+    headers: Mapping[str, str],
+    allowed_domains: list[str],
+    redirect_count: int,
+) -> str:
     if redirect_count == _MAX_REDIRECTS:
         raise FetchError("limite de redirecionamentos excedido")
-    location = response.headers.get("location")
+    location = _header_value(headers, "location")
     if not location:
         raise FetchError("redirecionamento sem Location")
-    candidate = normalize_url(location, base_url=str(response.url))
+    candidate = normalize_url(location, base_url=base_url)
     return require_allowed_url(candidate, allowed_domains)
 
 
@@ -314,22 +363,48 @@ async def _route_browser_request(
     *,
     allowed_domains: list[str],
     timeout_seconds: float,
-) -> None:
+) -> str | None:
     try:
-        require_allowed_url(route.request.url, allowed_domains)
+        current_url = require_allowed_url(route.request.url, allowed_domains)
     except UrlPolicyError:
         await route.abort("blockedbyclient")
-        return
+        return None
 
-    route_response = await route.fetch(
-        max_redirects=0,
-        timeout=timeout_seconds * 1000,
-    )
-    if route_response.status in _REDIRECT_STATUS:
+    for redirect_count in range(_MAX_REDIRECTS + 1):
+        if redirect_count == 0:
+            route_response = await route.fetch(
+                max_redirects=0,
+                timeout=timeout_seconds * 1000,
+            )
+        else:
+            route_response = await route.fetch(
+                url=current_url,
+                max_redirects=0,
+                timeout=timeout_seconds * 1000,
+            )
+        try:
+            response_url = require_allowed_url(
+                str(getattr(route_response, "url", current_url)),
+                allowed_domains,
+            )
+            if route_response.status not in _REDIRECT_STATUS:
+                await route.fulfill(response=route_response)
+                return response_url
+
+            current_url = _redirect_target_from_values(
+                base_url=response_url,
+                headers=getattr(route_response, "headers", {}),
+                allowed_domains=allowed_domains,
+                redirect_count=redirect_count,
+            )
+        except (FetchError, UrlPolicyError):
+            await route_response.dispose()
+            await route.abort("blockedbyclient")
+            return None
         await route_response.dispose()
-        await route.abort("blockedbyclient")
-        return
-    await route.fulfill(response=route_response)
+
+    await route.abort("blockedbyclient")
+    return None
 
 
 async def _with_retries[T: _StatusResult](
@@ -372,10 +447,18 @@ def _is_transient_exception(error: Exception) -> bool:
 
 
 def _headers_indicate_pdf(headers: Mapping[str, str]) -> bool:
-    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    content_disposition = headers.get("content-disposition", "")
+    content_type = _header_value(headers, "content-type").split(";", 1)[0].strip().lower()
+    content_disposition = _header_value(headers, "content-disposition")
     return content_type == "application/pdf" or bool(
         _CONTENT_DISPOSITION_PDF.search(content_disposition)
+    )
+
+
+def _header_value(headers: Mapping[str, str], name: str) -> str:
+    folded_name = name.casefold()
+    return next(
+        (str(value) for key, value in headers.items() if str(key).casefold() == folded_name),
+        "",
     )
 
 

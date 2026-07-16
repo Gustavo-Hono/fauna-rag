@@ -28,6 +28,7 @@ class SourceConfig(BaseModel):
     start_urls: Annotated[list[str], Field(min_length=1)]
     accepted_document_types: list[Literal["pdf"]] = Field(default_factory=lambda: ["pdf"])
     browser_fallback: bool = True
+    expected_min_documents: Annotated[int, Field(ge=1)] | None = None
 
     @model_validator(mode="after")
     def validate_source_policy(self) -> SourceConfig:
@@ -115,3 +116,4 @@ class DiscoveryRun:
     processed_pages: int
     failed_pages: int
     browser_fallbacks: int
+    incomplete_sources: tuple[str, ...] = ()

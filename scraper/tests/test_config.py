@@ -13,6 +13,45 @@ def test_load_project_source_configuration() -> None:
 
     assert [source.id for source in sources] == ["icmbio-livro-vermelho"]
     assert sources[0].allowed_domains == ["www.gov.br"]
+    assert sources[0].expected_min_documents == 7
+
+
+def test_source_without_expected_minimum_remains_valid(tmp_path: Path) -> None:
+    config = tmp_path / "sources.yaml"
+    config.write_text(
+        """
+sources:
+  - id: fonte
+    name: Fonte
+    publisher: ICMBio
+    category: teste
+    allowed_domains: [www.gov.br]
+    start_urls: [https://www.gov.br/documentos]
+""",
+        encoding="utf-8",
+    )
+
+    assert load_sources(config)[0].expected_min_documents is None
+
+
+def test_rejects_non_positive_expected_minimum(tmp_path: Path) -> None:
+    config = tmp_path / "sources.yaml"
+    config.write_text(
+        """
+sources:
+  - id: fonte
+    name: Fonte
+    publisher: ICMBio
+    category: teste
+    allowed_domains: [www.gov.br]
+    start_urls: [https://www.gov.br/documentos]
+    expected_min_documents: 0
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError):
+        load_sources(config)
 
 
 def test_rejects_start_url_outside_allowlist(tmp_path: Path) -> None:

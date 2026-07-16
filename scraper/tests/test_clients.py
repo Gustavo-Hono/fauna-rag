@@ -8,10 +8,12 @@ import pytest
 
 from fauna_rag_scraper.discovery.clients import (
     FetchError,
+    ScraplingStaticFetcher,
     _headers_indicate_pdf,
     _route_browser_request,
     _with_retries,
 )
+from fauna_rag_scraper.discovery.urls import UrlPolicyError
 from fauna_rag_scraper.models import PageResponse
 
 
@@ -100,9 +102,119 @@ def test_probe_recognizes_pdf_headers(
     assert _headers_indicate_pdf(headers) is expected
 
 
-class FakeBrowserResponse:
-    def __init__(self, status: int) -> None:
+class FakeStaticPage:
+    def __init__(
+        self,
+        *,
+        url: str,
+        status: int,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> None:
+        self.url = url
         self.status = status
+        self.headers = headers or {}
+        self.body = body
+        self.encoding = "utf-8"
+
+
+def test_static_fetcher_follows_allowed_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scrapling.fetchers import AsyncFetcher
+
+    start_url = "https://www.gov.br/icmbio/inicio"
+    final_url = "https://www.gov.br/icmbio/final"
+    pages = {
+        start_url: FakeStaticPage(
+            url=start_url,
+            status=302,
+            headers={"Location": "/icmbio/final"},
+        ),
+        final_url: FakeStaticPage(url=final_url, status=200, body=b"ok"),
+    }
+    calls: list[str] = []
+
+    async def fake_get(url: str, **_: object) -> FakeStaticPage:
+        calls.append(url)
+        return pages[url]
+
+    monkeypatch.setattr(AsyncFetcher, "get", fake_get)
+    result = asyncio.run(
+        ScraplingStaticFetcher().fetch(
+            start_url,
+            allowed_domains=["www.gov.br"],
+            timeout_seconds=5,
+            max_attempts=1,
+        )
+    )
+
+    assert calls == [start_url, final_url]
+    assert result.final_url == final_url
+    assert result.body == "ok"
+
+
+def test_static_fetcher_blocks_external_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scrapling.fetchers import AsyncFetcher
+
+    start_url = "https://www.gov.br/icmbio/inicio"
+
+    async def fake_get(url: str, **_: object) -> FakeStaticPage:
+        return FakeStaticPage(
+            url=url,
+            status=302,
+            headers={"location": "https://evil.example/final"},
+        )
+
+    monkeypatch.setattr(AsyncFetcher, "get", fake_get)
+    with pytest.raises(UrlPolicyError):
+        asyncio.run(
+            ScraplingStaticFetcher().fetch(
+                start_url,
+                allowed_domains=["www.gov.br"],
+                timeout_seconds=5,
+                max_attempts=1,
+            )
+        )
+
+
+def test_static_fetcher_enforces_redirect_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scrapling.fetchers import AsyncFetcher
+
+    calls: list[str] = []
+
+    async def fake_get(url: str, **_: object) -> FakeStaticPage:
+        calls.append(url)
+        index = int(url.rsplit("/", 1)[-1])
+        return FakeStaticPage(
+            url=url,
+            status=302,
+            headers={"location": f"/{index + 1}"},
+        )
+
+    monkeypatch.setattr(AsyncFetcher, "get", fake_get)
+    with pytest.raises(FetchError, match="limite de redirecionamentos"):
+        asyncio.run(
+            ScraplingStaticFetcher().fetch(
+                "https://www.gov.br/0",
+                allowed_domains=["www.gov.br"],
+                timeout_seconds=5,
+                max_attempts=1,
+            )
+        )
+
+    assert calls == [f"https://www.gov.br/{index}" for index in range(6)]
+
+
+class FakeBrowserResponse:
+    def __init__(
+        self,
+        status: int,
+        *,
+        url: str = "https://www.gov.br/icmbio/app.js",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status = status
+        self.url = url
+        self.headers = headers or {}
         self.disposed = False
 
     async def dispose(self) -> None:
@@ -115,16 +227,24 @@ class FakeBrowserRequest:
 
 
 class FakeBrowserRoute:
-    def __init__(self, url: str, status: int = 200) -> None:
+    def __init__(
+        self,
+        url: str,
+        status: int = 200,
+        *,
+        responses: list[FakeBrowserResponse] | None = None,
+    ) -> None:
         self.request = FakeBrowserRequest(url)
-        self.response = FakeBrowserResponse(status)
+        self.responses = responses or [FakeBrowserResponse(status, url=url)]
+        self.response = self.responses[0]
         self.fetch_calls: list[dict[str, object]] = []
         self.abort_calls: list[str] = []
         self.fulfilled: FakeBrowserResponse | None = None
 
     async def fetch(self, **kwargs: object) -> FakeBrowserResponse:
+        response = self.responses[len(self.fetch_calls)]
         self.fetch_calls.append(kwargs)
-        return self.response
+        return response
 
     async def abort(self, error_code: str) -> None:
         self.abort_calls.append(error_code)
@@ -136,7 +256,7 @@ class FakeBrowserRoute:
 def test_browser_route_fetches_allowed_url_without_redirects() -> None:
     route = FakeBrowserRoute("https://www.gov.br/icmbio/app.js")
 
-    asyncio.run(
+    final_url = asyncio.run(
         _route_browser_request(
             cast(Any, route),
             allowed_domains=["www.gov.br"],
@@ -144,15 +264,24 @@ def test_browser_route_fetches_allowed_url_without_redirects() -> None:
         )
     )
 
+    assert final_url == "https://www.gov.br/icmbio/app.js"
     assert route.fetch_calls == [{"max_redirects": 0, "timeout": 5000}]
     assert route.abort_calls == []
     assert route.fulfilled is route.response
 
 
-def test_browser_route_blocks_external_url_before_fetch() -> None:
-    route = FakeBrowserRoute("https://evil.example/app.js")
+def test_browser_route_follows_allowed_redirect() -> None:
+    start_url = "https://www.gov.br/icmbio/redirect"
+    final_url = "https://www.gov.br/icmbio/final.js"
+    first = FakeBrowserResponse(
+        302,
+        url=start_url,
+        headers={"Location": "/icmbio/final.js"},
+    )
+    final = FakeBrowserResponse(200, url=final_url)
+    route = FakeBrowserRoute(start_url, responses=[first, final])
 
-    asyncio.run(
+    result = asyncio.run(
         _route_browser_request(
             cast(Any, route),
             allowed_domains=["www.gov.br"],
@@ -160,18 +289,44 @@ def test_browser_route_blocks_external_url_before_fetch() -> None:
         )
     )
 
+    assert result == final_url
+    assert route.fetch_calls == [
+        {"max_redirects": 0, "timeout": 5000},
+        {"max_redirects": 0, "timeout": 5000, "url": final_url},
+    ]
+    assert first.disposed is True
+    assert final.disposed is False
+    assert route.fulfilled is final
+    assert route.abort_calls == []
+
+
+def test_browser_route_blocks_external_url_before_fetch() -> None:
+    route = FakeBrowserRoute("https://evil.example/app.js")
+
+    result = asyncio.run(
+        _route_browser_request(
+            cast(Any, route),
+            allowed_domains=["www.gov.br"],
+            timeout_seconds=5,
+        )
+    )
+
+    assert result is None
     assert route.fetch_calls == []
     assert route.abort_calls == ["blockedbyclient"]
     assert route.fulfilled is None
 
 
-def test_browser_route_blocks_redirect_response() -> None:
-    route = FakeBrowserRoute(
-        "https://www.gov.br/icmbio/redirect",
-        status=302,
+def test_browser_route_blocks_external_redirect() -> None:
+    start_url = "https://www.gov.br/icmbio/redirect"
+    response = FakeBrowserResponse(
+        302,
+        url=start_url,
+        headers={"location": "https://evil.example/final"},
     )
+    route = FakeBrowserRoute(start_url, responses=[response])
 
-    asyncio.run(
+    result = asyncio.run(
         _route_browser_request(
             cast(Any, route),
             allowed_domains=["www.gov.br"],
@@ -179,6 +334,53 @@ def test_browser_route_blocks_redirect_response() -> None:
         )
     )
 
+    assert result is None
+    assert response.disposed is True
+    assert route.abort_calls == ["blockedbyclient"]
+    assert route.fulfilled is None
+
+
+def test_browser_route_blocks_redirect_response_without_location() -> None:
+    route = FakeBrowserRoute(
+        "https://www.gov.br/icmbio/redirect",
+        status=302,
+    )
+
+    result = asyncio.run(
+        _route_browser_request(
+            cast(Any, route),
+            allowed_domains=["www.gov.br"],
+            timeout_seconds=5,
+        )
+    )
+
+    assert result is None
     assert route.response.disposed is True
+    assert route.abort_calls == ["blockedbyclient"]
+    assert route.fulfilled is None
+
+
+def test_browser_route_enforces_redirect_limit() -> None:
+    responses = [
+        FakeBrowserResponse(
+            302,
+            url=f"https://www.gov.br/{index}",
+            headers={"location": f"/{index + 1}"},
+        )
+        for index in range(6)
+    ]
+    route = FakeBrowserRoute("https://www.gov.br/0", responses=responses)
+
+    result = asyncio.run(
+        _route_browser_request(
+            cast(Any, route),
+            allowed_domains=["www.gov.br"],
+            timeout_seconds=5,
+        )
+    )
+
+    assert result is None
+    assert len(route.fetch_calls) == 6
+    assert all(response.disposed for response in responses)
     assert route.abort_calls == ["blockedbyclient"]
     assert route.fulfilled is None

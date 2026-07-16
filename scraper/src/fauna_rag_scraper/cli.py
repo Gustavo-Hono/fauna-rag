@@ -138,13 +138,14 @@ def _run_discovery(
             logger=logger,
         ).discover(sources)
     )
-    if result.processed_pages == 0 or result.failed_pages > 0:
+    if result.processed_pages == 0 or result.failed_pages > 0 or result.incomplete_sources:
         log_event(
             logger,
             logging.ERROR,
             "discovery_run_failed",
             processed_pages=result.processed_pages,
             failed_pages=result.failed_pages,
+            incomplete_sources=",".join(result.incomplete_sources),
         )
         return 1
 

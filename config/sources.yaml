@@ -10,3 +10,4 @@ sources:
     accepted_document_types:
       - pdf
     browser_fallback: true
+    expected_min_documents: 7

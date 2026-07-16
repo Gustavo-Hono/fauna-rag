@@ -172,6 +172,39 @@ def test_cli_does_not_replace_output_when_all_pages_fail(
     assert result == 1
 
 
+def test_cli_does_not_replace_output_when_source_is_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "result.jsonl"
+    FakeService.result = DiscoveryRun(
+        documents=(),
+        processed_pages=1,
+        failed_pages=0,
+        browser_fallbacks=0,
+        incomplete_sources=("fonte",),
+    )
+    monkeypatch.setattr(cli, "DiscoveryService", FakeService)
+    monkeypatch.setattr(cli, "load_sources", lambda _path, _source_id: [_source()])
+
+    def forbidden_writer(_path: Path, _documents: object) -> None:
+        raise AssertionError("writer não deveria ser chamado")
+
+    monkeypatch.setattr(cli, "write_documents_atomic", forbidden_writer)
+
+    try:
+        result = cli.main(["discover", "--config", "unused.yaml", "--output", str(output)])
+    finally:
+        FakeService.result = DiscoveryRun(
+            documents=(),
+            processed_pages=1,
+            failed_pages=0,
+            browser_fallbacks=0,
+        )
+
+    assert result == 1
+
+
 def test_cli_returns_configuration_error_for_missing_file(tmp_path: Path) -> None:
     missing = tmp_path / "missing.yaml"
 

@@ -1,8 +1,13 @@
 # Secrets and local configuration
 credentials/*
 !credentials/.gitkeep
-*.service-account.json
+*service-account*.json
 gcp-key*.json
+application_default_credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
 .env
 .env.*
 !.env.example
@@ -45,12 +50,35 @@ coverage/
 .tox/
 .nox/
 .pyre/
+.hypothesis/
+.ipynb_checkpoints/
 .venv/
 .uv-cache/
 pip-wheel-metadata/
 
+# Logs and generated test reports
+*.log
+logs/
+coverage.xml
+junit*.xml
+test-results/
+playwright-report/
+
 # JavaScript / frontend artefacts
 node_modules/
+.next/
+.nuxt/
+.svelte-kit/
+.vite/
+.parcel-cache/
+.turbo/
+*.tsbuildinfo
+.eslintcache
+.stylelintcache
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
 # IDE and editor state
 .idea/

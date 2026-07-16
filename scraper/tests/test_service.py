@@ -183,6 +183,88 @@ def test_static_documents_do_not_start_browser(
     assert browser.calls == []
 
 
+def test_javascript_page_with_static_documents_uses_browser_and_merges_results(
+    source: SourceConfig,
+    quiet_logger: logging.Logger,
+) -> None:
+    start_url = source.start_urls[0]
+    static_pdf_url = "https://www.gov.br/icmbio/volume-estatico.pdf"
+    rendered_pdf_url = "https://www.gov.br/icmbio/volume-renderizado.pdf"
+    static = MapFetcher(
+        {
+            start_url: PageResponse(
+                body=(
+                    f'<a href="{static_pdf_url}">Titulo estatico</a>'
+                    '<div id="app"></div><script src="/app.js"></script>'
+                ),
+                final_url=start_url,
+                status_code=200,
+            )
+        }
+    )
+    browser = MapFetcher(
+        {
+            start_url: PageResponse(
+                body=(
+                    f'<a href="{static_pdf_url}">Titulo renderizado</a>'
+                    f'<a href="{rendered_pdf_url}">Novo documento</a>'
+                ),
+                final_url=start_url,
+                status_code=200,
+            )
+        }
+    )
+
+    result = asyncio.run(
+        _service(static=static, browser=browser, logger=quiet_logger).discover([source])
+    )
+
+    assert result.processed_pages == 1
+    assert result.browser_fallbacks == 1
+    assert browser.calls == [start_url]
+    assert {document.pdf_url for document in result.documents} == {
+        static_pdf_url,
+        rendered_pdf_url,
+    }
+    static_document = next(
+        document for document in result.documents if document.pdf_url == static_pdf_url
+    )
+    assert static_document.title == "Titulo renderizado"
+
+
+def test_disabled_browser_fallback_preserves_static_documents_on_javascript_page(
+    source: SourceConfig,
+    quiet_logger: logging.Logger,
+) -> None:
+    start_url = source.start_urls[0]
+    static_pdf_url = "https://www.gov.br/icmbio/volume-estatico.pdf"
+    source_without_browser = source.model_copy(update={"browser_fallback": False})
+    static = MapFetcher(
+        {
+            start_url: PageResponse(
+                body=(
+                    f'<a href="{static_pdf_url}">Titulo estatico</a>'
+                    '<div id="app"></div><script src="/app.js"></script>'
+                ),
+                final_url=start_url,
+                status_code=200,
+            )
+        }
+    )
+    browser = MapFetcher({})
+
+    result = asyncio.run(
+        _service(static=static, browser=browser, logger=quiet_logger).discover(
+            [source_without_browser]
+        )
+    )
+
+    assert result.processed_pages == 1
+    assert result.browser_fallbacks == 0
+    assert [document.pdf_url for document in result.documents] == [static_pdf_url]
+    assert browser.calls == []
+
+
 def test_javascript_shell_uses_browser_fallback(
     fixture_dir: Path,
     source: SourceConfig,
@@ -294,3 +376,57 @@ def test_partial_failure_keeps_successful_results(
     assert result.processed_pages == 1
     assert result.failed_pages == 1
     assert len(result.documents) == 1
+
+
+def test_marks_source_incomplete_when_document_count_is_below_minimum(
+    fixture_dir: Path,
+    source: SourceConfig,
+    quiet_logger: logging.Logger,
+) -> None:
+    start_url = source.start_urls[0]
+    constrained_source = source.model_copy(update={"expected_min_documents": 2})
+    static = MapFetcher(
+        {
+            start_url: PageResponse(
+                body=_read(fixture_dir, "rendered.html"),
+                final_url=start_url,
+                status_code=200,
+            )
+        }
+    )
+
+    result = asyncio.run(
+        _service(static=static, browser=MapFetcher({}), logger=quiet_logger).discover(
+            [constrained_source]
+        )
+    )
+
+    assert len(result.documents) == 1
+    assert result.incomplete_sources == (source.id,)
+
+
+def test_source_meeting_expected_minimum_is_complete(
+    fixture_dir: Path,
+    source: SourceConfig,
+    quiet_logger: logging.Logger,
+) -> None:
+    start_url = source.start_urls[0]
+    constrained_source = source.model_copy(update={"expected_min_documents": 4})
+    static = MapFetcher(
+        {
+            start_url: PageResponse(
+                body=_read(fixture_dir, "icmbio_page.html"),
+                final_url=start_url,
+                status_code=200,
+            )
+        }
+    )
+
+    result = asyncio.run(
+        _service(static=static, browser=MapFetcher({}), logger=quiet_logger).discover(
+            [constrained_source]
+        )
+    )
+
+    assert len(result.documents) == 4
+    assert result.incomplete_sources == ()

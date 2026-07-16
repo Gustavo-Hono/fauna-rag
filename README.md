@@ -43,20 +43,29 @@ Google Cloud até esse smoke test ser executado.
 
 ### Validação executada neste workspace
 
-Em 12 de julho de 2026:
+Em 15 de julho de 2026:
 
-- 126 testes passaram; os 2 testes MinIO opt-in ficaram ignorados na suíte comum;
+- a suíte coletou 141 testes: 139 passaram e os 2 testes MinIO opt-in foram ignorados na execução
+  comum;
 - os 2 testes de integração passaram separadamente contra o MinIO real;
-- Ruff, o check de formatação, Pyright e `uv lock --check` passaram;
-- a descoberta real do ICMBio respondeu 200 e encontrou 7 PDFs sem fallback de browser;
-- o download real do Volume I publicou 4.432.139 bytes no MinIO com
-  SHA-256 `8a582e527d30ba0bb1297e354536e151015a75029c8aefc2af384ddb707b8514`;
-- a segunda execução detectou o mesmo conteúdo por SHA-256 e não criou outro PDF.
+- Ruff, o check de formatação e Pyright passaram;
+- o Chromium do Patchright abriu e renderizou uma página de smoke;
+- a descoberta real do ICMBio respondeu 200 e encontrou os 7 volumes sem fallback de browser;
+- os 7 PDFs foram validados e publicados no MinIO, totalizando 147.573.647 bytes;
+- o bucket ficou com 7 PDFs, 7 manifestos imutáveis e 7 arquivos `latest.json` coerentes com o
+  snapshot local;
+- uma segunda execução completa terminou com `downloaded_count=0`, `unchanged_count=7` e
+  `manifest_count=7`.
 
-A página atual funcionou pelo Scrapling estático. O caminho de política do Patchright possui testes
-com fakes, mas o Chromium real não foi aberto nesse smoke porque a fonte não precisou do fallback.
-Sites externos podem mudar; repita os comandos de descoberta e smoke antes de um processamento
-grande.
+A página oficial atual funcionou pelo Scrapling estático. O Patchright permanece como fallback e o
+Chromium real passou no smoke local. Sites externos podem mudar; repita os comandos de descoberta e
+download antes de iniciar os próximos estágios de processamento.
+
+O corpus configurado neste momento é a página oficial do Livro Vermelho do ICMBio. Portanto,
+“coleta completa” significa os 7 volumes descobertos nessa página; o scraper não percorre todo o
+portal do ICMBio. Novas coleções devem ser cadastradas explicitamente em `config/sources.yaml`.
+A fonte atual também define `expected_min_documents: 7`: se o site devolver menos documentos, o
+comando falha e preserva o último snapshot válido.
 
 ## Por onde começar a ler o código
 
@@ -117,48 +126,35 @@ aberta no navegador. O script sobe também o PostgreSQL, embora o scraper ainda 
 
 ## Início rápido local
 
-Execute a partir da raiz do repositório.
+Execute a partir da raiz do repositório. A ordem abaixo é a que funciona para um teste do zero.
 
-### 1. Configure o ambiente
+### 1. Prepare o `.env`
+
+Se ainda não existir, crie a partir do exemplo:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-As credenciais do exemplo são somente para desenvolvimento local. Troque-as se a máquina for
-compartilhada.
+As credenciais do exemplo servem para desenvolvimento local. Não publique esse arquivo.
 
 ### 2. Instale as dependências
-
-O `uv.lock` já está versionado. O fluxo normal e reproduzível é:
 
 ```powershell
 uv sync --locked
 ```
 
-Use `uv sync` sem `--locked` somente quando estiver atualizando dependências de propósito; nesse
-caso, revise e versione também a alteração do lock.
+Esse comando instala o workspace Python com o lock já versionado. Use `uv sync` sem `--locked` apenas quando estiver atualizando dependências de propósito.
 
-O workspace instala o pacote `fauna-rag-scraper`, Boto3, cliente GCS, pytest, Ruff e Pyright.
+### 3. Suba o ambiente local do MinIO e do PostgreSQL
 
-A fonte ICMBio atual passou pelo fetch estático. Para deixar o fallback JavaScript disponível caso
-a página mude ou para testar outra fonte com `browser_fallback: true`, instale o Chromium:
-
-```powershell
-uv run patchright install chromium
-```
-
-### 3. Se for baixar para MinIO, suba o Compose
-
-Faça isso antes de `download` com o backend padrão e antes dos testes MinIO. `discover` não
-precisa desta etapa. O bootstrap valida o Compose, sobe MinIO/PostgreSQL e aguarda os healthchecks
-e o init do bucket:
+Faça isso antes do `download` com backend padrão `s3` e antes dos testes de integração com MinIO:
 
 ```powershell
 .\scripts\dev-up.ps1
 ```
 
-O equivalente manual é:
+Se quiser executar manualmente, os comandos equivalentes são:
 
 ```powershell
 docker compose config --quiet
@@ -166,60 +162,26 @@ docker compose up -d
 docker compose ps -a
 ```
 
-Serviços locais:
+O que você deve ver:
 
-| Serviço | Endereço | Uso |
-| --- | --- | --- |
-| MinIO API | `http://127.0.0.1:9000` | backend S3 do scraper |
-| MinIO Console | `http://127.0.0.1:9001` | inspeção manual dos objetos |
-| PostgreSQL | `127.0.0.1:5432` | banco futuro dos vetores/metadados |
+- MinIO saudável em `http://127.0.0.1:9000`;
+- console do MinIO em `http://127.0.0.1:9001`;
+- PostgreSQL saudável em `127.0.0.1:5432`;
+- `minio-init` com `Exited (0)`.
 
-O serviço one-shot `minio-init` deve aparecer como `Exited (0)`: ele cria o bucket de forma
-idempotente, habilita versionamento e mantém o bucket privado. MinIO e Postgres devem aparecer
-como `healthy`. O comando não usa `--wait` de propósito: o Compose v5 trata o término saudável do
-serviço one-shot como container parado e retorna código 1, apesar de a inicialização ter concluído.
+O bucket `fauna-rag` é criado automaticamente.
 
-Confira o pgvector:
+### 4. Opcional: instale Chromium para o fallback de browser
+
+A descoberta funciona só com HTTP estático na maioria dos casos. Se uma fonte exigir JavaScript, ou se você quiser testar o fallback, instale o Chromium do Patchright:
 
 ```powershell
-docker compose exec -T postgres sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT extversion FROM pg_extension WHERE extname = ''vector'';"'
+uv run patchright install chromium
 ```
 
-Um retorno como `0.8.5` confirma a extensão. O script em
-[`001-enable-vector.sql`](infra/postgres/init/001-enable-vector.sql) roda na primeira criação do
-volume.
+### 5. Rode a descoberta
 
-### 4. Rode os testes rápidos
-
-```powershell
-uv run ruff check .
-uv run ruff format --check .
-uv run pyright
-uv run pytest
-```
-
-A suíte normal não acessa internet, Chromium, MinIO nem GCS. Os testes de integração com MinIO
-ficam ignorados até serem habilitados explicitamente.
-
-### 5. Valide o MinIO real
-
-Com os containers saudáveis:
-
-```powershell
-$env:RUN_MINIO_INTEGRATION = "1"
-uv run pytest scraper/tests/test_minio_integration.py -q
-Remove-Item Env:RUN_MINIO_INTEGRATION
-```
-
-Os testes criam namespaces únicos. Um exercita o contrato de baixo nível — versionamento, bytes,
-SHA-256, upload idempotente, manifestos, CAS concorrente de `latest.json` e a regressão de
-`If-Match` sobre chave inexistente. O outro percorre `PdfDownloader → DownloadService → factory →
-MinIO` duas vezes e confirma a segunda resposta HTTP condicional como inalterada. Ao final, todas
-as versões criadas nesses namespaces são removidas.
-
-### 6. Execute o scraper
-
-A descoberta pode ser executada com o Compose desligado e não exige `.env` de storage:
+A descoberta não depende do Compose e pode rodar com ele desligado.
 
 ```powershell
 uv run fauna-rag-scraper discover `
@@ -228,46 +190,75 @@ uv run fauna-rag-scraper discover `
   --output data/discoveries/documents-discovered.jsonl
 ```
 
-Selecione primeiro um documento real:
+Isso gera um snapshot JSONL com os PDFs encontrados.
+
+### 6. Inspecione o que foi descoberto
 
 ```powershell
-$document = Get-Content data/discoveries/documents-discovered.jsonl |
-  ForEach-Object { $_ | ConvertFrom-Json } |
-  Select-Object -First 1
-
-$document | Select-Object document_id, title, pdf_url
+$docs = Get-Content data/discoveries/documents-discovered.jsonl | ForEach-Object { $_ | ConvertFrom-Json }
+$docs | Select-Object document_id, title, volume, pdf_url | Format-Table -AutoSize
 ```
 
-Smoke test do download:
+Se quiser testar só um documento, escolha um item da lista e guarde em `$doc`.
 
-Com o backend padrão `s3`, confirme antes que `.\scripts\dev-up.ps1` terminou com MinIO
-`healthy` e `minio-init` em `Exited (0)`. Se estiver usando GCS, o Compose pode ficar desligado,
-mas ADC e o bucket precisam estar configurados.
+### 7. Rode um download de smoke test
+
+Com o backend padrão `s3`, o Compose precisa estar saudável antes deste passo.
+
+```powershell
+$doc = $docs | Where-Object { $_.volume -eq 'anfibios' } | Select-Object -First 1
+
+uv run fauna-rag-scraper download `
+  --config config/sources.yaml `
+  --input data/discoveries/documents-discovered.jsonl `
+  --document-id $doc.document_id `
+  --output data/manifests/documents-downloaded.jsonl
+```
+
+Esse comando baixa o PDF, calcula checksums e publica o arquivo no MinIO.
+
+### 8. Rode o download completo
+
+Depois do smoke test, você pode processar todos os documentos descobertos:
 
 ```powershell
 uv run fauna-rag-scraper download `
   --config config/sources.yaml `
   --input data/discoveries/documents-discovered.jsonl `
-  --document-id $document.document_id `
   --output data/manifests/documents-downloaded.jsonl
 ```
 
-Depois, para todos os documentos descobertos:
+### 9. Verifique no MinIO
+
+Abra o console em `http://127.0.0.1:9001` com as credenciais do `.env`:
+
+- usuário: `MINIO_ROOT_USER`
+- senha: `MINIO_ROOT_PASSWORD`
+
+Os objetos esperados ficam em:
+
+- `raw/pdfs/<document_id>/<sha256>.pdf`
+- `manifests/downloads/<document_id>/<sha256>.json`
+- `manifests/downloads/<document_id>/latest.json`
+
+### 10. Rode os testes
 
 ```powershell
-uv run fauna-rag-scraper download
+uv run ruff check .
+uv run ruff format --check .
+uv run pyright
+uv run pytest
 ```
 
-O downloader:
+Se quiser validar o MinIO real, habilite o teste de integração explicitamente:
 
-- revalida `source_id`, URLs e redirecionamentos pela allowlist;
-- baixa por streaming para `.pdf.part`, sem carregar o PDF inteiro em memória;
-- exige `Content-Type: application/pdf`, assinatura `%PDF-`, tamanho coerente e limite máximo;
-- calcula SHA-256 e CRC32C durante o streaming;
-- usa ETag/Last-Modified da origem em requisições HTTP condicionais;
-- cria o PDF por hash com `If-None-Match: *` no S3/MinIO ou generation precondition no GCS;
-- atualiza `latest.json` com compare-and-swap;
-- remove o temporário no sucesso, falha ou cancelamento.
+```powershell
+$env:RUN_MINIO_INTEGRATION = "1"
+uv run pytest scraper/tests/test_minio_integration.py -q
+Remove-Item Env:RUN_MINIO_INTEGRATION
+```
+
+A suíte comum não acessa internet, Chromium, MinIO nem GCS.
 
 ## Infraestrutura Docker
 
