@@ -1,8 +1,8 @@
 # FaunaRAG Brasil
 
 Pipeline de ingestão para uma futura plataforma RAG sobre a fauna brasileira. O repositório segue
-o [PRD](PRD_FaunaRAG_Brasil.md) por marcos e, neste momento, entrega a descoberta e o download
-confiável de PDFs oficiais.
+o [PRD](PRD_FaunaRAG_Brasil.md) por marcos e, neste momento, entrega descoberta, download confiável
+e extração incremental das páginas de PDFs oficiais.
 
 ```text
 página oficial cadastrada
@@ -18,6 +18,10 @@ ArtifactStorage
         └─ Google Cloud Storage
         ▼
 PDF por hash + manifesto imutável + latest.json + snapshot JSONL local
+        │
+        ├─ extract: cache validado + PyMuPDF, uma página por vez
+        ▼
+pages.jsonl imutável + manifesto de extração + latest.json + checkpoint local
 ```
 
 O scraper não recebe URLs arbitrárias. A página inicial, os PDFs, os recursos do navegador e cada
@@ -32,8 +36,9 @@ redirecionamento precisam pertencer à allowlist da fonte em
 | 1 — Descoberta | Implementado | Scrapling, fallback Patchright conservador, allowlist, sondagem de links, JSONL atômico e CLI |
 | 2 — Download | Implementado | streaming, validação de PDF, SHA-256/CRC32C, HTTP condicional, deduplicação e manifestos |
 | 2 — Storage | Implementado | contrato plug-and-play, MinIO/S3 e GCS, criação condicional e CAS de `latest.json` |
-| 3 — Base vetorial | Infra pronta | PostgreSQL 17 + pgvector 0.8.5 no Compose; extração, chunking e embeddings ainda não começaram |
-| 3 a 6 — Extração ao índice | Não iniciado | PyMuPDF, checkpoints, chunking e vetorização |
+| 3 — Extração incremental | Implementado | PyMuPDF por página, cache validado, checkpoint local, retomada e artefatos versionados |
+| 3 — Base vetorial | Infra pronta | PostgreSQL 17 + pgvector 0.8.5 no Compose, ainda sem uso pelo pipeline |
+| 4 a 6 — Chunking ao índice | Não iniciado | chunking, embeddings, FAISS/retrieval e vetorização |
 | 7 a 13 — API, frontend e deploy | Não iniciado | retrieval, geração, cache, React, avaliação e Cloud Run |
 
 “Scraper implementado” aqui significa que o fluxo e suas garantias estão no código e possuem
@@ -43,23 +48,21 @@ Google Cloud até esse smoke test ser executado.
 
 ### Validação executada neste workspace
 
-Em 15 de julho de 2026:
+Em 1º de agosto de 2026:
 
-- a suíte coletou 141 testes: 139 passaram e os 2 testes MinIO opt-in foram ignorados na execução
-  comum;
-- os 2 testes de integração passaram separadamente contra o MinIO real;
-- Ruff, o check de formatação e Pyright passaram;
-- o Chromium do Patchright abriu e renderizou uma página de smoke;
+- a suíte comum coletou 176 testes: 173 passaram e os 3 testes MinIO opt-in foram ignorados;
+- os 3 testes de integração passaram separadamente contra o MinIO real, incluindo extração,
+  reexecução e `--force` convergente sem nova versão dos artefatos imutáveis;
+- `uv sync`, Ruff, o check de formatação, Pyright e `docker compose config --quiet` passaram;
 - a descoberta real do ICMBio respondeu 200 e encontrou os 7 volumes sem fallback de browser;
-- os 7 PDFs foram validados e publicados no MinIO, totalizando 147.573.647 bytes;
-- o bucket ficou com 7 PDFs, 7 manifestos imutáveis e 7 arquivos `latest.json` coerentes com o
-  snapshot local;
-- uma segunda execução completa terminou com `downloaded_count=0`, `unchanged_count=7` e
-  `manifest_count=7`.
+- o smoke real baixou os 6.546.815 bytes do Volume V — Anfíbios e extraiu suas 131 páginas em
+  sequência: 131 `ok`, nenhuma vazia e nenhuma com falha;
+- a segunda extração do mesmo hash terminou com `extracted_count=0` e `unchanged_count=1`, sem
+  reprocessar páginas.
 
 A página oficial atual funcionou pelo Scrapling estático. O Patchright permanece como fallback e o
-Chromium real passou no smoke local. Sites externos podem mudar; repita os comandos de descoberta e
-download antes de iniciar os próximos estágios de processamento.
+Chromium real passou no smoke local. Sites externos podem mudar; repita os comandos de descoberta,
+download e extração quando quiser validar novamente o corpus.
 
 O corpus configurado neste momento é a página oficial do Livro Vermelho do ICMBio. Portanto,
 “coleta completa” significa os 7 volumes descobertos nessa página; o scraper não percorre todo o
@@ -71,8 +74,8 @@ comando falha e preserva o último snapshot válido.
 
 Esta ordem acompanha a execução real:
 
-1. [`cli.py`](scraper/src/fauna_rag_scraper/cli.py) — comandos `discover` e `download`, composição
-   dos serviços e escrita dos snapshots.
+1. [`cli.py`](scraper/src/fauna_rag_scraper/cli.py) — comandos `discover`, `download` e `extract`,
+   composição dos serviços e escrita dos snapshots.
 2. [`config.py`](scraper/src/fauna_rag_scraper/config.py) e
    [`sources.yaml`](config/sources.yaml) — envs, limites e allowlists.
 3. [`discovery/service.py`](scraper/src/fauna_rag_scraper/discovery/service.py) — orquestração da
@@ -90,7 +93,13 @@ Esta ordem acompanha a execução real:
    ponto de seleção do provider.
 8. [`storage/s3.py`](scraper/src/fauna_rag_scraper/storage/s3.py) e
    [`storage/gcs.py`](scraper/src/fauna_rag_scraper/storage/gcs.py) — detalhes de MinIO/S3 e GCS.
-9. [`scraper/tests`](scraper/tests) — exemplos executáveis das garantias e dos casos de falha.
+9. [`extraction/service.py`](scraper/src/fauna_rag_scraper/extraction/service.py) — extração
+   sequencial, reconciliação, retomada e publicação.
+10. [`extraction/cache.py`](scraper/src/fauna_rag_scraper/extraction/cache.py),
+    [`extraction/extractor.py`](scraper/src/fauna_rag_scraper/extraction/extractor.py) e
+    [`extraction/io.py`](scraper/src/fauna_rag_scraper/extraction/io.py) — cache, PyMuPDF e estado
+    incremental local.
+11. [`scraper/tests`](scraper/tests) — exemplos executáveis das garantias e dos casos de falha.
 
 Sim: a parte dinâmica está feita com Patchright. Ela só é acionada quando o HTML estático parece
 ser um shell JavaScript e a fonte permite fallback. O navegador bloqueia service workers, recursos
@@ -116,6 +125,7 @@ scraper atual ainda não grava vetores.
 | `discover` | não | acessa somente as páginas oficiais |
 | fallback Patchright | não | precisa do Chromium, não de containers |
 | `download` com backend padrão `s3` | sim | publica PDFs e manifestos no MinIO local |
+| `extract` com backend padrão `s3` | sim | lê o PDF e publica páginas/manifestos no MinIO local |
 | testes `test_minio_integration.py` | sim | exercitam o MinIO real |
 | conferir ou usar pgvector local | sim | PostgreSQL roda no Compose |
 | `download` com backend `gcs` | não | usa bucket e credenciais ADC do Google Cloud |
@@ -241,7 +251,40 @@ Os objetos esperados ficam em:
 - `manifests/downloads/<document_id>/<sha256>.json`
 - `manifests/downloads/<document_id>/latest.json`
 
-### 10. Rode os testes
+### 10. Extraia um documento
+
+O comando usa o manifesto produzido pelo download para obter exatamente a versão identificada pelo
+SHA-256. Escolha um `document_id` do snapshot ou omita a opção para processar todos:
+
+```powershell
+uv run fauna-rag-scraper extract `
+  --input data/manifests/documents-downloaded.jsonl `
+  --document-id $doc.document_id `
+  --output data/manifests/documents-extracted.jsonl
+```
+
+Cada página física gera imediatamente uma linha local, seguida por um checkpoint atômico. Uma
+interrupção retoma automaticamente do primeiro índice ainda não confirmado. Repita o mesmo comando:
+ele deve concluir com `unchanged_count=1`, sem abrir o PDF nem reprocessar páginas.
+
+`--force` apaga somente `pages.jsonl`, `checkpoint.json` e temporários do progresso local dessa
+versão. O PDF validado continua no cache. A extração recomeça na página zero, mas os artefatos
+versionados remotos nunca são sobrescritos:
+
+```powershell
+uv run fauna-rag-scraper extract `
+  --input data/manifests/documents-downloaded.jsonl `
+  --document-id $doc.document_id `
+  --output data/manifests/documents-extracted.jsonl `
+  --force
+```
+
+Se o novo `pages.jsonl` tiver o mesmo SHA-256 e tamanho, o resultado converge e o manifesto remoto
+original é reutilizado, inclusive seus timestamps. Se páginas, contadores ou identidade do PDF
+divergirem, o comando falha: uma alteração real do algoritmo exige incrementar
+`extraction_version` no código.
+
+### 11. Rode os testes
 
 ```powershell
 uv run ruff check .
@@ -260,6 +303,44 @@ Remove-Item Env:RUN_MINIO_INTEGRATION
 
 A suíte comum não acessa internet, Chromium, MinIO nem GCS.
 
+## Contrato da extração
+
+O `pages.jsonl` contém uma linha por página, na ordem física do PDF:
+
+```json
+{
+  "document_id": "livro-vermelho-mamiferos",
+  "document_sha256": "...",
+  "pdf_page_index": 311,
+  "page_number": 312,
+  "printed_page_label": "298",
+  "text": "Texto extraído...",
+  "character_count": 2451,
+  "extraction_status": "ok",
+  "extraction_version": "v1"
+}
+```
+
+- `pdf_page_index`: índice físico zero-based usado pelo PyMuPDF; nunca é renumerado.
+- `page_number`: posição física one-based, sempre `pdf_page_index + 1`.
+- `printed_page_label`: valor opcional retornado exclusivamente por `Page.get_label()`; é `null`
+  quando o PDF não declara um rótulo seguro.
+- `extraction_status`: `ok` para texto extraído, `possible_scanned_page` para página sem texto e
+  `failed` para exceção isolada. Uma falha registra apenas `error_code` e não interrompe o documento.
+- `extraction_version`: identidade do algoritmo e do contrato; mudanças capazes de alterar o
+  conteúdo exigem uma nova versão.
+
+A leitura usa `Page.get_text("blocks", sort=True)` e mantém somente blocos textuais. A normalização
+uniformiza quebras de linha, aplica NFC, remove controles inválidos e espaços no fim das linhas sem
+remover hifens, cabeçalhos, rodapés ou conteúdo útil para citações. Este marco não executa OCR,
+chunking, embeddings ou chamadas a modelos.
+
+O checkpoint é exclusivamente local. `pages.jsonl` é sincronizado antes de avançar
+`next_page_index`; se uma queda deixar a última linha parcial, somente essa linha não confirmada é
+descartada. Na retomada, o JSONL é validado do início ao fim e prevalece quando está à frente do
+checkpoint. Checkpoint à frente, corrompido ou pertencente a outro hash/versão causa erro e pode ser
+reiniciado explicitamente com `--force`.
+
 ## Infraestrutura Docker
 
 O [`compose.yaml`](compose.yaml) fixa:
@@ -270,7 +351,8 @@ O [`compose.yaml`](compose.yaml) fixa:
 
 As portas estão vinculadas a `127.0.0.1`, e os dados ficam nos volumes nomeados `minio-data` e
 `postgres-data`. O scraper usa a API na porta 9000; abrir o console da porta 9001 é opcional.
-Desligar o Compose não afeta `discover`, mas faz o `download` padrão falhar ao publicar no MinIO.
+Desligar o Compose não afeta `discover`, mas faz `download` e `extract` com backend padrão falharem
+ao acessar o MinIO.
 
 Para parar preservando dados:
 
@@ -308,6 +390,7 @@ orientar build a partir do source; não use essa imagem como decisão de produç
 | `PDF_MAX_SIZE_BYTES` | `524288000` | não | limite de 500 MiB |
 | `PDF_DOWNLOAD_CHUNK_SIZE_BYTES` | `1048576` | não | chunk de 1 MiB |
 | `DOWNLOAD_TEMP_DIRECTORY` | `data/local-cache/downloads` | não | cache temporário |
+| `EXTRACTION_CACHE_DIRECTORY` | `data/local-cache/extraction` | não | PDF validado e progresso local |
 
 ### Contrato comum de storage
 
@@ -317,6 +400,8 @@ orientar build a partir do source; não use essa imagem como decisão de produç
 | `STORAGE_BUCKET` | `fauna-rag` | sim para download | nome puro, sem esquema/caminho |
 | `STORAGE_RAW_PREFIX` | `raw` | não | prefixo dos PDFs |
 | `STORAGE_DOWNLOAD_MANIFEST_PREFIX` | `manifests/downloads` | não | prefixo dos manifestos |
+| `STORAGE_PROCESSED_PREFIX` | `processed` | não | prefixo das páginas extraídas |
+| `STORAGE_EXTRACTION_MANIFEST_PREFIX` | `manifests/extractions` | não | manifestos da extração |
 | `STORAGE_TIMEOUT_SECONDS` | `120` | não | timeout por operação |
 
 Os aliases `STORAGE_BACKEND`, `S3_BUCKET`, `GCS_BUCKET`, `GCS_RAW_PREFIX`,
@@ -350,14 +435,14 @@ arquivo.
 | `POSTGRES_PORT` | `5432` | porta do host |
 | `DATABASE_URL` | URL local | conexão dos próximos marcos |
 
-`DATABASE_URL` ainda não é consumida pelo código. Ela já está reservada para a implementação de
-extração/indexação.
+`DATABASE_URL` ainda não é consumida pelo código. Ela está reservada para os marcos posteriores de
+indexação; a extração atual persiste somente arquivos e manifestos.
 
 ## Troca futura para GCS
 
 A escolha de provider ocorre somente em
-[`storage/factory.py`](scraper/src/fauna_rag_scraper/storage/factory.py). O serviço, os modelos de
-execução e a CLI usam `ArtifactStorage`; portanto, não é necessário reescrever o scraper.
+[`storage/factory.py`](scraper/src/fauna_rag_scraper/storage/factory.py). Descoberta, download e
+extração usam o mesmo contrato de artefatos; portanto, não é necessário reescrever o pipeline.
 
 No `.env`:
 
@@ -401,7 +486,11 @@ Locais:
 ```text
 data/discoveries/documents-discovered.jsonl
 data/manifests/documents-downloaded.jsonl
+data/manifests/documents-extracted.jsonl
 data/local-cache/downloads/*.pdf.part
+data/local-cache/extraction/<document_id>/<sha256>/source.pdf
+data/local-cache/extraction/<document_id>/<sha256>/<extraction_version>/pages.jsonl
+data/local-cache/extraction/<document_id>/<sha256>/<extraction_version>/checkpoint.json
 ```
 
 No backend, com prefixos padrão:
@@ -410,13 +499,17 @@ No backend, com prefixos padrão:
 s3://<bucket>/raw/pdfs/<document_id>/<sha256>.pdf
 s3://<bucket>/manifests/downloads/<document_id>/<sha256>.json
 s3://<bucket>/manifests/downloads/<document_id>/latest.json
+s3://<bucket>/processed/pages/<document_id>/<sha256>/<extraction_version>/pages.jsonl
+s3://<bucket>/manifests/extractions/<document_id>/<sha256>/<extraction_version>.json
+s3://<bucket>/manifests/extractions/<document_id>/latest.json
 ```
 
 No GCS, a estrutura é igual e o esquema da URI muda para `gs://`.
 
-O PDF e o manifesto por SHA são imutáveis. `latest.json` pode mudar, mas apenas com um token CAS
-obtido na leitura anterior. Uma colisão só é aceita quando tamanho, tipo, hash/CRC e metadados do
-artefato continuam coerentes.
+O PDF, `pages.jsonl` e os manifestos identificados por SHA/versão são imutáveis. Os ponteiros
+`latest.json` podem mudar; o de download mantém o CAS existente e o da extração é gravado somente
+depois que páginas e manifesto versionado foram escritos e validados. Uma colisão versionada só é
+aceita quando tamanho e hash, além dos campos determinísticos do manifesto, continuam coerentes.
 
 ## Testes
 
@@ -429,7 +522,12 @@ test_download_service.py     idempotência e orquestração
 test_s3_storage.py           contrato S3/MinIO com fake
 test_gcs_storage.py          contrato GCS com fake
 test_storage_factory.py      seleção plug-and-play e passagem de configuração
-test_minio_integration.py    contrato contra container real, opt-in
+test_extraction_cache.py     cache por hash, CRC32C, tamanho, assinatura e temporários
+test_extraction_extractor.py índices físicos, labels, texto, página vazia e normalização
+test_extraction_io.py        JSONL incremental, linha parcial, checkpoint e reconciliação
+test_extraction_service.py   retomada, falhas isoladas, publicação e idempotência semântica
+test_extraction_cli.py       seleção, `--force`, snapshot e códigos de saída
+test_minio_integration.py    download e extração contra container real, opt-in
 test_cli.py                  códigos de saída, seleção e snapshots
 ```
 
@@ -441,6 +539,11 @@ uv run pytest scraper/tests/test_clients.py `
   scraper/tests/test_download_service.py `
   scraper/tests/test_s3_storage.py `
   scraper/tests/test_gcs_storage.py `
+  scraper/tests/test_extraction_cache.py `
+  scraper/tests/test_extraction_extractor.py `
+  scraper/tests/test_extraction_io.py `
+  scraper/tests/test_extraction_service.py `
+  scraper/tests/test_extraction_cli.py `
   scraper/tests/test_cli.py
 ```
 

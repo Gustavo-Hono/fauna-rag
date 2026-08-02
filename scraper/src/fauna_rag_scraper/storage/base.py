@@ -27,6 +27,20 @@ class StoredDownloadManifest:
     version_token: str
 
 
+@dataclass(frozen=True, slots=True)
+class StoredArtifact:
+    """Metadados neutros de um objeto persistido pelo pipeline."""
+
+    provider: Literal["s3", "gcs"]
+    key: str
+    uri: str
+    size: int
+    sha256: str | None
+    version_token: str
+    etag: str | None
+    content_type: str
+
+
 class ArtifactStorage(Protocol):
     async def get_download_manifest(self, document_id: str) -> StoredDownloadManifest | None:
         """Obtém o manifesto mais recente do documento."""
@@ -60,4 +74,32 @@ class ArtifactStorage(Protocol):
         expected_latest_version_token: str | None = None,
     ) -> None:
         """Persiste uma versão imutável e atualiza o ponteiro latest."""
+        ...
+
+
+class ExtractionArtifactStorage(ArtifactStorage, Protocol):
+    """Extensão genérica exigida pelos estágios posteriores ao download."""
+
+    async def download_pdf(self, manifest: DownloadManifest, destination: Path) -> StoredPdf:
+        """Materializa exatamente a versão de PDF descrita pelo manifesto."""
+        ...
+
+    async def get_artifact(self, key: str) -> StoredArtifact | None:
+        """Obtém metadados neutros de uma chave relativa do bucket."""
+        ...
+
+    async def read_artifact(self, key: str, *, max_size_bytes: int) -> bytes | None:
+        """Lê integralmente um artefato pequeno, aplicando limite de tamanho."""
+        ...
+
+    async def upload_artifact(
+        self,
+        *,
+        key: str,
+        path: Path,
+        content_type: str,
+        sha256: str,
+        overwrite: bool = False,
+    ) -> StoredArtifact:
+        """Publica arquivo genérico, imutável por padrão, e valida convergência."""
         ...

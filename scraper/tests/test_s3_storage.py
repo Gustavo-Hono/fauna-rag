@@ -537,3 +537,93 @@ def test_get_download_manifest_returns_payload_and_etag_cas_token() -> None:
     assert state is not None
     assert state.manifest == manifest
     assert state.version_token == '"latest-etag"'
+
+
+def test_download_pdf_materializes_exact_manifest_version(tmp_path: Path) -> None:
+    manifest = _manifest(content_length=9, storage_crc32c=CRC32C)
+    storage, client = _storage()
+    client.seed(
+        key=PDF_KEY,
+        body=b"%PDF-test",
+        content_type="application/pdf",
+        metadata={"document_id": DOCUMENT_ID, "sha256": SHA256, "crc32c": CRC32C},
+        etag=manifest.storage_etag or '"pdf-etag"',
+        version_id=manifest.storage_version_token,
+    )
+    destination = tmp_path / "downloaded.pdf"
+
+    stored = asyncio.run(storage.download_pdf(manifest, destination))
+
+    assert destination.read_bytes() == b"%PDF-test"
+    assert stored.version_token == manifest.storage_version_token
+    call = client.get_object_calls[-1]
+    assert call["VersionId"] == manifest.storage_version_token
+    assert call["IfMatch"] == manifest.storage_etag
+
+
+def test_generic_artifact_is_immutable_and_latest_can_overwrite(tmp_path: Path) -> None:
+    path = tmp_path / "pages.jsonl"
+    path.write_bytes(b'{"page":1}\n')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    storage, client = _storage()
+    key = "processed/pages/document/hash/v1/pages.jsonl"
+
+    first = asyncio.run(
+        storage.upload_artifact(
+            key=key,
+            path=path,
+            content_type="application/x-ndjson",
+            sha256=digest,
+        )
+    )
+    converged = asyncio.run(
+        storage.upload_artifact(
+            key=key,
+            path=path,
+            content_type="application/x-ndjson",
+            sha256=digest,
+        )
+    )
+    latest_key = "manifests/extractions/document/latest.json"
+    latest = asyncio.run(
+        storage.upload_artifact(
+            key=latest_key,
+            path=path,
+            content_type="application/json",
+            sha256=digest,
+            overwrite=True,
+        )
+    )
+
+    assert first.sha256 == digest
+    assert converged.sha256 == digest
+    assert latest.key == latest_key
+    immutable_calls = [call for call in client.put_object_calls if call["Key"] == key]
+    assert all(call["IfNoneMatch"] == "*" for call in immutable_calls)
+    latest_call = next(call for call in client.put_object_calls if call["Key"] == latest_key)
+    assert "IfNoneMatch" not in latest_call
+    assert asyncio.run(storage.read_artifact(key, max_size_bytes=100)) == path.read_bytes()
+
+
+def test_generic_artifact_rejects_divergent_collision(tmp_path: Path) -> None:
+    requested = tmp_path / "requested.jsonl"
+    requested.write_bytes(b"requested\n")
+    digest = hashlib.sha256(requested.read_bytes()).hexdigest()
+    key = "processed/pages/document/hash/v1/pages.jsonl"
+    storage, client = _storage()
+    client.seed(
+        key=key,
+        body=b"existing\n",
+        content_type="application/x-ndjson",
+        metadata={"sha256": hashlib.sha256(b"existing\n").hexdigest()},
+    )
+
+    with pytest.raises(S3IntegrityError, match="diverge"):
+        asyncio.run(
+            storage.upload_artifact(
+                key=key,
+                path=requested,
+                content_type="application/x-ndjson",
+                sha256=digest,
+            )
+        )

@@ -12,6 +12,7 @@ from typing import Any
 import boto3
 import google_crc32c
 import httpx
+import pymupdf
 import pytest
 from botocore.client import Config
 from botocore.exceptions import ClientError
@@ -21,6 +22,8 @@ from fauna_rag_scraper.config import ScraperSettings
 from fauna_rag_scraper.downloading.client import PdfDownloader
 from fauna_rag_scraper.downloading.models import DownloadManifest
 from fauna_rag_scraper.downloading.service import DownloadService
+from fauna_rag_scraper.extraction.models import ExtractionManifest
+from fauna_rag_scraper.extraction.service import ExtractionService
 from fauna_rag_scraper.identity import document_id_for
 from fauna_rag_scraper.models import DiscoveredDocument, SourceConfig
 from fauna_rag_scraper.storage.factory import create_artifact_storage
@@ -318,6 +321,126 @@ def test_download_pipeline_is_idempotent_with_real_minio(
         assert len(requests) == 2
         assert requests[1].headers["if-none-match"] == '"source-v1"'
         assert not list((tmp_path / "downloads").glob("*.part"))
+    finally:
+        _delete_all_versions(client, bucket=bucket, prefix=root_prefix)
+
+
+def test_extraction_pipeline_is_idempotent_with_real_minio(tmp_path: Path) -> None:
+    settings = ScraperSettings()
+    bucket = settings.storage_bucket or "fauna-rag"
+    endpoint = settings.s3_endpoint_url or "http://127.0.0.1:9000"
+    access_key = settings.s3_access_key_id or "fauna_rag"
+    secret_key = (
+        settings.s3_secret_access_key.get_secret_value()
+        if settings.s3_secret_access_key is not None
+        else "fauna_rag_dev_password"
+    )
+    run_id = uuid.uuid4().hex
+    root_prefix = f"integration-tests/{run_id}"
+    integration_settings = settings.model_copy(
+        update={
+            "artifact_storage_backend": "s3",
+            "storage_bucket": bucket,
+            "storage_raw_prefix": f"{root_prefix}/raw",
+            "storage_download_manifest_prefix": f"{root_prefix}/downloads",
+            "storage_processed_prefix": f"{root_prefix}/processed",
+            "storage_extraction_manifest_prefix": f"{root_prefix}/extractions",
+            "extraction_cache_directory": tmp_path / "extraction-cache",
+            "s3_endpoint_url": endpoint,
+            "s3_access_key_id": access_key,
+            "s3_secret_access_key": SecretStr(secret_key),
+            "s3_addressing_style": "path",
+        }
+    )
+    client = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name=settings.s3_region_name,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        verify=settings.s3_verify_tls,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
+    storage = create_artifact_storage(integration_settings)
+    document_id = f"integration-{run_id}"
+    pdf_path = tmp_path / "extraction.pdf"
+    pdf = pymupdf.open()
+    try:
+        pdf.new_page().insert_text((72, 72), "Primeira página")
+        pdf.new_page()
+        pdf.save(pdf_path, no_new_id=True)
+    finally:
+        pdf.close()
+    payload = pdf_path.read_bytes()
+    sha256 = hashlib.sha256(payload).hexdigest()
+    checksum = google_crc32c.Checksum(payload)
+    crc32c = base64.b64encode(checksum.digest()).decode("ascii")
+
+    try:
+        stored_pdf = _run(
+            storage.upload_pdf(
+                document_id=document_id,
+                sha256=sha256,
+                crc32c=crc32c,
+                content_length=len(payload),
+                path=pdf_path,
+                metadata={"source_id": "integration"},
+            )
+        )
+        instant = datetime.now(UTC)
+        download = DownloadManifest(
+            schema_version=2,
+            source_id="integration",
+            document_id=document_id,
+            title="Extração MinIO",
+            publisher="FaunaRAG",
+            source_page_url="https://example.invalid/source",
+            pdf_url="https://example.invalid/document.pdf",
+            resolved_pdf_url="https://example.invalid/document.pdf",
+            category="integration",
+            volume=None,
+            storage_provider="s3",
+            storage_uri=stored_pdf.uri,
+            storage_version_token=stored_pdf.version_token,
+            storage_etag=stored_pdf.etag,
+            storage_crc32c=stored_pdf.crc32c,
+            sha256=sha256,
+            content_length=len(payload),
+            etag=None,
+            last_modified=None,
+            downloaded_at=instant,
+            discovered_at=instant,
+        )
+        service = ExtractionService(
+            settings=integration_settings,
+            storage=storage,
+            logger=logging.getLogger("minio-extraction-integration"),
+        )
+        first = _run(service.run([download]))
+        second = _run(service.run([download]))
+        forced = _run(service.run([download], force=True))
+
+        assert first.extracted_count == 1
+        assert first.successful_pages == 1
+        assert first.empty_pages == 1
+        assert second.unchanged_count == 1
+        assert forced.extracted_count == 1
+        assert forced.manifests[0] == first.manifests[0]
+
+        pages_key = f"{root_prefix}/processed/pages/{document_id}/{sha256}/v1/pages.jsonl"
+        version_key = f"{root_prefix}/extractions/{document_id}/{sha256}/v1.json"
+        latest_key = f"{root_prefix}/extractions/{document_id}/latest.json"
+        pages = _run(storage.read_artifact(pages_key, max_size_bytes=1024 * 1024))
+        version = _run(storage.read_artifact(version_key, max_size_bytes=1024 * 1024))
+        latest = _run(storage.read_artifact(latest_key, max_size_bytes=1024 * 1024))
+        assert pages is not None and len(pages.splitlines()) == 2
+        assert version is not None and latest is not None
+        assert ExtractionManifest.model_validate_json(version) == first.manifests[0]
+        assert ExtractionManifest.model_validate_json(latest) == first.manifests[0]
+
+        versions = client.list_object_versions(Bucket=bucket, Prefix=root_prefix)["Versions"]
+        assert sum(item["Key"] == pages_key for item in versions) == 1
+        assert sum(item["Key"] == version_key for item in versions) == 1
     finally:
         _delete_all_versions(client, bucket=bucket, prefix=root_prefix)
 

@@ -21,6 +21,9 @@ from fauna_rag_scraper.downloading.io import (
 )
 from fauna_rag_scraper.downloading.models import DownloadManifest
 from fauna_rag_scraper.downloading.service import DownloadService
+from fauna_rag_scraper.extraction.io import read_extraction_manifests
+from fauna_rag_scraper.extraction.models import ExtractionManifest
+from fauna_rag_scraper.extraction.service import ExtractionService
 from fauna_rag_scraper.jsonl import write_documents_atomic, write_models_atomic
 from fauna_rag_scraper.logging import configure_logging, log_event
 from fauna_rag_scraper.models import DiscoveredDocument
@@ -80,6 +83,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="limita a execução a um document_id; pode ser repetido",
     )
+
+    extract = subparsers.add_parser(
+        "extract",
+        help="extrai incrementalmente as páginas dos PDFs armazenados",
+    )
+    extract.add_argument(
+        "--input",
+        type=Path,
+        default=Path("data/manifests/documents-downloaded.jsonl"),
+        help="snapshot JSONL produzido por download",
+    )
+    extract.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/manifests/documents-extracted.jsonl"),
+        help="snapshot local dos manifestos de extração",
+    )
+    extract.add_argument(
+        "--document-id",
+        dest="document_ids",
+        action="append",
+        help="limita a execução a um document_id; pode ser repetido",
+    )
+    extract.add_argument(
+        "--force",
+        action="store_true",
+        help="remove somente o progresso local e reextrai desde a primeira página",
+    )
     return parser
 
 
@@ -94,6 +125,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_discovery(args, settings, logger)
         if args.command == "download":
             return _run_download(args, settings, logger)
+        if args.command == "extract":
+            return _run_extraction(args, settings, logger)
         raise ConfigurationError(f"comando desconhecido: {args.command}")
     except KeyboardInterrupt:
         log_event(logger, logging.WARNING, "run_interrupted")
@@ -224,6 +257,63 @@ def _run_download(
     return 0
 
 
+def _run_extraction(
+    args: argparse.Namespace,
+    settings: ScraperSettings,
+    logger: logging.Logger,
+) -> int:
+    downloads = read_download_manifests(args.input)
+    downloads = _filter_download_manifests(downloads, args.document_ids)
+    if not downloads:
+        raise InputDataError("nenhum documento selecionado para extração")
+    previous_snapshot = (
+        read_extraction_manifests(args.output, missing_ok=True) if args.document_ids else []
+    )
+    storage = create_artifact_storage(settings)
+    result = asyncio.run(
+        ExtractionService(
+            settings=settings,
+            storage=storage,
+            logger=logger,
+        ).run(downloads, force=bool(args.force))
+    )
+    if result.failed_count > 0 or len(result.manifests) != len(downloads):
+        log_event(
+            logger,
+            logging.ERROR,
+            "extraction_run_failed",
+            attempted_count=result.attempted_count,
+            extracted_count=result.extracted_count,
+            resumed_count=result.resumed_count,
+            unchanged_count=result.unchanged_count,
+            failed_count=result.failed_count,
+        )
+        return 1
+
+    manifests = (
+        _merge_extraction_manifests(previous_snapshot, result.manifests)
+        if args.document_ids
+        else result.manifests
+    )
+    write_models_atomic(args.output, manifests)
+    log_event(
+        logger,
+        logging.INFO,
+        "extraction_run_completed",
+        attempted_count=result.attempted_count,
+        extracted_count=result.extracted_count,
+        resumed_count=result.resumed_count,
+        unchanged_count=result.unchanged_count,
+        successful_pages=result.successful_pages,
+        empty_pages=result.empty_pages,
+        failed_pages=result.failed_pages,
+        resumed_pages=result.resumed_pages,
+        manifest_count=len(manifests),
+        output=str(args.output),
+    )
+    return 0
+
+
 def _filter_documents(
     documents: list[DiscoveredDocument],
     selected_ids: list[str] | None,
@@ -243,6 +333,29 @@ def _merge_manifests(
     previous: list[DownloadManifest],
     current: tuple[DownloadManifest, ...],
 ) -> tuple[DownloadManifest, ...]:
+    by_id = {manifest.document_id: manifest for manifest in previous}
+    by_id.update({manifest.document_id: manifest for manifest in current})
+    return tuple(by_id[document_id] for document_id in sorted(by_id))
+
+
+def _filter_download_manifests(
+    manifests: list[DownloadManifest],
+    selected_ids: list[str] | None,
+) -> list[DownloadManifest]:
+    if not selected_ids:
+        return manifests
+    selected = set(selected_ids)
+    available = {manifest.document_id for manifest in manifests}
+    missing = sorted(selected - available)
+    if missing:
+        raise InputDataError(f"document_id não encontrado: {', '.join(missing)}")
+    return [manifest for manifest in manifests if manifest.document_id in selected]
+
+
+def _merge_extraction_manifests(
+    previous: list[ExtractionManifest],
+    current: tuple[ExtractionManifest, ...],
+) -> tuple[ExtractionManifest, ...]:
     by_id = {manifest.document_id: manifest for manifest in previous}
     by_id.update({manifest.document_id: manifest for manifest in current})
     return tuple(by_id[document_id] for document_id in sorted(by_id))

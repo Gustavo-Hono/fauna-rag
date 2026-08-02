@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from fauna_rag_scraper.config import ScraperSettings
-from fauna_rag_scraper.storage.base import ArtifactStorage
+from fauna_rag_scraper.storage.base import ExtractionArtifactStorage
 from fauna_rag_scraper.storage.gcs import GcsArtifactStorage
 from fauna_rag_scraper.storage.s3 import S3ArtifactStorage
 
 
-def create_artifact_storage(settings: ScraperSettings) -> ArtifactStorage:
+def create_artifact_storage(settings: ScraperSettings) -> ExtractionArtifactStorage:
     """Constrói o adapter configurado sem vazar decisões para o pipeline."""
 
     bucket = settings.require_storage_bucket()

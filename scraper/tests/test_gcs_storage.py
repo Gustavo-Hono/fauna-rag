@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -46,12 +47,18 @@ class FakeBlob:
         self.filename_upload_calls.append({"filename": filename, **kwargs})
         if self.filename_upload_error is not None:
             raise self.filename_upload_error
+        expected_generation = kwargs.get("if_generation_match")
+        live_generation = self.generation if self.exists else 0
+        if expected_generation is not None and int(expected_generation) != live_generation:
+            raise PreconditionFailed("generation mismatch")
         path = Path(filename)
         self.exists = True
+        self.payload = path.read_bytes()
         self.content_type = str(kwargs["content_type"])
         self.size = path.stat().st_size
-        self.crc32c = str(kwargs["crc32c_checksum_value"])
-        self.generation = 1
+        checksum = kwargs.get("crc32c_checksum_value")
+        self.crc32c = str(checksum) if checksum is not None else None
+        self.generation = (self.generation or 0) + 1
         self.etag = "pdf-etag"
 
     def upload_from_string(self, payload: bytes, **kwargs: Any) -> None:
@@ -74,6 +81,11 @@ class FakeBlob:
         if not self.exists or self.payload is None:
             raise NotFound("missing fake blob")
         return self.payload
+
+    def download_to_filename(self, filename: str, **_kwargs: Any) -> None:
+        if not self.exists or self.payload is None:
+            raise NotFound("missing fake blob")
+        Path(filename).write_bytes(self.payload)
 
     def reload(self, **kwargs: Any) -> None:
         self.reload_calls.append(kwargs)
@@ -173,6 +185,7 @@ def _existing_pdf(blob: FakeBlob, *, crc32c: str = CRC32C) -> None:
     blob.crc32c = crc32c
     blob.generation = 7
     blob.etag = "existing-etag"
+    blob.payload = b"%PDF-test"
 
 
 def test_pdf_uri_uses_deterministic_layout_and_normalized_prefixes() -> None:
@@ -489,3 +502,87 @@ def test_get_download_manifest_returns_none_or_valid_latest() -> None:
     assert state is not None
     assert state.manifest == manifest
     assert state.version_token == "9"
+
+
+def test_download_pdf_materializes_exact_generation(tmp_path: Path) -> None:
+    manifest = _manifest()
+    storage, bucket = _storage()
+    blob = bucket.blob(PDF_KEY)
+    _existing_pdf(blob)
+    blob.generation = int(manifest.storage_version_token)
+    destination = tmp_path / "downloaded.pdf"
+
+    stored = asyncio.run(storage.download_pdf(manifest, destination))
+
+    assert destination.read_bytes() == b"%PDF-test"
+    assert stored.version_token == manifest.storage_version_token
+    assert bucket.get_blob_calls[-1][1]["generation"] == int(manifest.storage_version_token)
+
+
+def test_generic_artifact_is_immutable_and_latest_can_overwrite(tmp_path: Path) -> None:
+    path = tmp_path / "pages.jsonl"
+    path.write_bytes(b'{"page":1}\n')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    storage, bucket = _storage()
+    key = "processed/pages/document/hash/v1/pages.jsonl"
+
+    first = asyncio.run(
+        storage.upload_artifact(
+            key=key,
+            path=path,
+            content_type="application/x-ndjson",
+            sha256=digest,
+        )
+    )
+    converged = asyncio.run(
+        storage.upload_artifact(
+            key=key,
+            path=path,
+            content_type="application/x-ndjson",
+            sha256=digest,
+        )
+    )
+    latest_key = "manifests/extractions/document/latest.json"
+    latest = asyncio.run(
+        storage.upload_artifact(
+            key=latest_key,
+            path=path,
+            content_type="application/json",
+            sha256=digest,
+            overwrite=True,
+        )
+    )
+
+    assert first.sha256 == digest
+    assert converged.sha256 == digest
+    assert latest.key == latest_key
+    assert bucket.blobs[key].filename_upload_calls[0]["if_generation_match"] == 0
+    assert "if_generation_match" not in bucket.blobs[latest_key].filename_upload_calls[0]
+    assert asyncio.run(storage.read_artifact(key, max_size_bytes=100)) == path.read_bytes()
+
+
+def test_generic_artifact_rejects_divergent_collision(tmp_path: Path) -> None:
+    path = tmp_path / "pages.jsonl"
+    path.write_bytes(b"requested\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    storage, bucket = _storage()
+    key = "processed/pages/document/hash/v1/pages.jsonl"
+    blob = bucket.blob(key)
+    blob.exists = True
+    blob.payload = b"existing\n"
+    blob.size = len(blob.payload)
+    blob.content_type = "application/x-ndjson"
+    blob.metadata = {"sha256": hashlib.sha256(blob.payload).hexdigest()}
+    blob.generation = 3
+    blob.etag = "existing-etag"
+    blob.filename_upload_error = PreconditionFailed("already exists")
+
+    with pytest.raises(GcsIntegrityError, match="diverge"):
+        asyncio.run(
+            storage.upload_artifact(
+                key=key,
+                path=path,
+                content_type="application/x-ndjson",
+                sha256=digest,
+            )
+        )

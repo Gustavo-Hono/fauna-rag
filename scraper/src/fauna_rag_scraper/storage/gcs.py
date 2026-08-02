@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ from google.cloud.storage.retry import DEFAULT_RETRY_IF_GENERATION_SPECIFIED
 
 from fauna_rag_scraper.downloading.models import DownloadManifest, parse_download_manifest
 from fauna_rag_scraper.storage.base import (
+    StoredArtifact,
     StoredDownloadManifest,
     StoredPdf,
 )
@@ -196,6 +199,157 @@ class GcsArtifactStorage:
             expected_latest_version_token,
         )
 
+    async def download_pdf(self, manifest: DownloadManifest, destination: Path) -> StoredPdf:
+        operation = asyncio.create_task(
+            asyncio.to_thread(self._download_pdf, manifest, destination)
+        )
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await operation
+            except Exception:
+                pass
+            raise
+
+    def _download_pdf(self, manifest: DownloadManifest, destination: Path) -> StoredPdf:
+        if manifest.storage_provider != "gcs":
+            raise GcsIntegrityError("manifesto pertence a outro provider")
+        expected_uri = self.pdf_uri(manifest.document_id, manifest.sha256)
+        if manifest.storage_uri != expected_uri:
+            raise GcsIntegrityError("manifesto aponta para uma URI GCS inesperada")
+        try:
+            generation = int(manifest.storage_version_token)
+        except ValueError as error:
+            raise GcsIntegrityError("generation do PDF é inválida") from error
+        blob = self._bucket.get_blob(
+            self._pdf_key(manifest.document_id, manifest.sha256),
+            generation=generation,
+            timeout=self._timeout_seconds,
+        )
+        if blob is None:
+            raise GcsIntegrityError("versão do PDF não foi encontrada")
+        stored = self._validated_stored_pdf(
+            blob,
+            document_id=manifest.document_id,
+            sha256=manifest.sha256,
+            expected_size=manifest.content_length,
+            expected_crc32c=manifest.storage_crc32c,
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(
+            str(destination),
+            if_generation_match=generation,
+            timeout=self._timeout_seconds,
+            checksum="auto",
+        )
+        with destination.open("rb") as output:
+            os.fsync(output.fileno())
+        return stored
+
+    async def get_artifact(self, key: str) -> StoredArtifact | None:
+        _validate_artifact_key(key)
+        return await asyncio.to_thread(self._get_artifact, key)
+
+    def _get_artifact(self, key: str) -> StoredArtifact | None:
+        blob = self._bucket.get_blob(key, timeout=self._timeout_seconds)
+        if blob is None:
+            return None
+        return self._stored_artifact(key, blob)
+
+    async def read_artifact(self, key: str, *, max_size_bytes: int) -> bytes | None:
+        _validate_artifact_key(key)
+        if max_size_bytes <= 0:
+            raise GcsConfigurationError("limite de leitura deve ser positivo")
+        return await asyncio.to_thread(self._read_artifact, key, max_size_bytes)
+
+    def _read_artifact(self, key: str, max_size_bytes: int) -> bytes | None:
+        blob = self._bucket.get_blob(key, timeout=self._timeout_seconds)
+        if blob is None:
+            return None
+        if blob.size is None or int(blob.size) < 0 or int(blob.size) > max_size_bytes:
+            raise GcsIntegrityError("artefato excede o limite de leitura")
+        if blob.generation is None:
+            raise GcsIntegrityError("artefato não possui generation")
+        payload = blob.download_as_bytes(
+            if_generation_match=int(blob.generation),
+            timeout=self._timeout_seconds,
+            checksum="auto",
+        )
+        if len(payload) != int(blob.size) or len(payload) > max_size_bytes:
+            raise GcsIntegrityError("corpo do artefato GCS é inválido")
+        return payload
+
+    async def upload_artifact(
+        self,
+        *,
+        key: str,
+        path: Path,
+        content_type: str,
+        sha256: str,
+        overwrite: bool = False,
+    ) -> StoredArtifact:
+        _validate_artifact_key(key)
+        _validate_sha256(sha256)
+        operation = asyncio.create_task(
+            asyncio.to_thread(
+                self._upload_artifact,
+                key,
+                path,
+                content_type,
+                sha256,
+                overwrite,
+            )
+        )
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await operation
+            except Exception:
+                pass
+            raise
+
+    def _upload_artifact(
+        self,
+        key: str,
+        path: Path,
+        content_type: str,
+        sha256: str,
+        overwrite: bool,
+    ) -> StoredArtifact:
+        size = path.stat().st_size
+        if size <= 0 or _sha256_file(path) != sha256:
+            raise GcsIntegrityError("arquivo local genérico é inválido")
+        blob = self._bucket.blob(key)
+        blob.chunk_size = _UPLOAD_CHUNK_SIZE
+        blob.metadata = {"sha256": sha256}
+        options: dict[str, Any] = {
+            "content_type": content_type,
+            "checksum": "auto",
+            "timeout": self._timeout_seconds,
+        }
+        if not overwrite:
+            options["if_generation_match"] = 0
+            options["retry"] = _CONDITIONAL_RETRY
+        try:
+            blob.upload_from_filename(str(path), **options)
+        except PreconditionFailed as error:
+            if overwrite:
+                raise
+            existing_blob = self._bucket.get_blob(key, timeout=self._timeout_seconds)
+            if existing_blob is None:
+                raise GcsIntegrityError("artefato imutável não apareceu após conflito") from error
+            existing = self._stored_artifact(key, existing_blob)
+            if existing.size != size or existing.sha256 != sha256:
+                raise GcsIntegrityError("artefato imutável remoto diverge do local") from error
+            return existing
+        stored_blob = self._bucket.get_blob(key, timeout=self._timeout_seconds) or blob
+        stored = self._stored_artifact(key, stored_blob)
+        if stored.size != size or stored.sha256 != sha256:
+            raise GcsIntegrityError("artefato enviado diverge do arquivo local")
+        return stored
+
     def _upload_download_manifest(
         self,
         manifest: DownloadManifest,
@@ -302,6 +456,25 @@ class GcsArtifactStorage:
             etag=str(blob.etag) if blob.etag is not None else None,
         )
 
+    def _stored_artifact(self, key: str, blob: Any) -> StoredArtifact:
+        if blob.size is None or int(blob.size) <= 0:
+            raise GcsIntegrityError("tamanho do artefato GCS é inválido")
+        if blob.generation is None:
+            raise GcsIntegrityError("artefato GCS não possui generation")
+        if not blob.content_type:
+            raise GcsIntegrityError("artefato GCS não possui Content-Type")
+        metadata = blob.metadata or {}
+        return StoredArtifact(
+            provider="gcs",
+            key=key,
+            uri=f"gs://{self._bucket_name}/{key}",
+            size=int(blob.size),
+            sha256=str(metadata["sha256"]) if metadata.get("sha256") else None,
+            version_token=str(blob.generation),
+            etag=str(blob.etag) if blob.etag is not None else None,
+            content_type=str(blob.content_type),
+        )
+
     def _pdf_key(self, document_id: str, sha256: str) -> str:
         return f"{self._raw_prefix}/pdfs/{document_id}/{sha256}.pdf"
 
@@ -339,3 +512,21 @@ def _validate_segment(value: str) -> None:
 def _validate_sha256(value: str) -> None:
     if not re.fullmatch(r"[a-f0-9]{64}", value):
         raise GcsConfigurationError("SHA-256 inválido")
+
+
+def _validate_artifact_key(value: str) -> None:
+    if (
+        not value
+        or value.startswith("/")
+        or "\\" in value
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+    ):
+        raise GcsConfigurationError("chave de artefato inválida")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()

@@ -16,6 +16,7 @@ def test_reads_common_and_s3_settings_from_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     temporary_directory = tmp_path / "downloads"
+    extraction_directory = tmp_path / "extraction"
     monkeypatch.setenv("ARTIFACT_STORAGE_BACKEND", "S3")
     monkeypatch.setenv("STORAGE_BUCKET", "bucket-test")
     monkeypatch.setenv("STORAGE_RAW_PREFIX", "/custom/raw/")
@@ -24,6 +25,11 @@ def test_reads_common_and_s3_settings_from_environment(
         "/custom/manifests/",
     )
     monkeypatch.setenv("STORAGE_TIMEOUT_SECONDS", "45")
+    monkeypatch.setenv("STORAGE_PROCESSED_PREFIX", "/custom/processed/")
+    monkeypatch.setenv(
+        "STORAGE_EXTRACTION_MANIFEST_PREFIX",
+        "/custom/extractions/",
+    )
     monkeypatch.setenv("S3_ENDPOINT_URL", "http://minio:9000")
     monkeypatch.setenv("S3_REGION", "sa-east-1")
     monkeypatch.setenv("S3_ACCESS_KEY_ID", "minio-user")
@@ -33,6 +39,7 @@ def test_reads_common_and_s3_settings_from_environment(
     monkeypatch.setenv("PDF_MAX_SIZE_BYTES", "123456")
     monkeypatch.setenv("PDF_DOWNLOAD_CHUNK_SIZE_BYTES", "65536")
     monkeypatch.setenv("DOWNLOAD_TEMP_DIRECTORY", str(temporary_directory))
+    monkeypatch.setenv("EXTRACTION_CACHE_DIRECTORY", str(extraction_directory))
 
     settings = _settings_without_dotenv()
 
@@ -40,6 +47,8 @@ def test_reads_common_and_s3_settings_from_environment(
     assert settings.require_storage_bucket() == "bucket-test"
     assert settings.storage_raw_prefix == "custom/raw"
     assert settings.storage_download_manifest_prefix == "custom/manifests"
+    assert settings.storage_processed_prefix == "custom/processed"
+    assert settings.storage_extraction_manifest_prefix == "custom/extractions"
     assert settings.storage_timeout_seconds == 45
     assert settings.s3_endpoint_url == "http://minio:9000"
     assert settings.s3_region_name == "sa-east-1"
@@ -51,6 +60,7 @@ def test_reads_common_and_s3_settings_from_environment(
     assert settings.pdf_max_size_bytes == 123456
     assert settings.pdf_download_chunk_size_bytes == 65536
     assert settings.download_temp_directory == temporary_directory
+    assert settings.extraction_cache_directory == extraction_directory
 
 
 def test_reads_legacy_gcs_aliases(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -67,6 +67,14 @@ class ScraperSettings(BaseSettings):
             "GCS_DOWNLOAD_MANIFEST_PREFIX",
         ),
     )
+    storage_processed_prefix: str = Field(
+        default="processed",
+        validation_alias="STORAGE_PROCESSED_PREFIX",
+    )
+    storage_extraction_manifest_prefix: str = Field(
+        default="manifests/extractions",
+        validation_alias="STORAGE_EXTRACTION_MANIFEST_PREFIX",
+    )
     storage_timeout_seconds: float = Field(
         default=120.0,
         gt=0,
@@ -121,6 +129,10 @@ class ScraperSettings(BaseSettings):
         default=Path("data/local-cache/downloads"),
         validation_alias="DOWNLOAD_TEMP_DIRECTORY",
     )
+    extraction_cache_directory: Path = Field(
+        default=Path("data/local-cache/extraction"),
+        validation_alias="EXTRACTION_CACHE_DIRECTORY",
+    )
 
     @field_validator("log_level")
     @classmethod
@@ -135,7 +147,12 @@ class ScraperSettings(BaseSettings):
     def normalize_storage_backend(cls, value: object) -> object:
         return value.lower() if isinstance(value, str) else value
 
-    @field_validator("storage_raw_prefix", "storage_download_manifest_prefix")
+    @field_validator(
+        "storage_raw_prefix",
+        "storage_download_manifest_prefix",
+        "storage_processed_prefix",
+        "storage_extraction_manifest_prefix",
+    )
     @classmethod
     def normalize_storage_prefix(cls, value: str) -> str:
         normalized = value.strip().strip("/")
