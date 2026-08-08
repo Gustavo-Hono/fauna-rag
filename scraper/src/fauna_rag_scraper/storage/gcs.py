@@ -257,6 +257,36 @@ class GcsArtifactStorage:
             return None
         return self._stored_artifact(key, blob)
 
+    async def download_artifact(self, key: str, destination: Path) -> StoredArtifact:
+        _validate_artifact_key(key)
+        operation = asyncio.create_task(
+            asyncio.to_thread(self._download_artifact, key, destination)
+        )
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await operation
+            except Exception:
+                pass
+            raise
+
+    def _download_artifact(self, key: str, destination: Path) -> StoredArtifact:
+        blob = self._bucket.get_blob(key, timeout=self._timeout_seconds)
+        if blob is None:
+            raise GcsIntegrityError("artefato não foi encontrado")
+        stored = self._stored_artifact(key, blob)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(
+            str(destination),
+            if_generation_match=int(stored.version_token),
+            timeout=self._timeout_seconds,
+            checksum="auto",
+        )
+        with destination.open("rb") as output:
+            os.fsync(output.fileno())
+        return stored
+
     async def read_artifact(self, key: str, *, max_size_bytes: int) -> bytes | None:
         _validate_artifact_key(key)
         if max_size_bytes <= 0:

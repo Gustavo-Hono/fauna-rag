@@ -18,6 +18,8 @@ from botocore.client import Config
 from botocore.exceptions import ClientError
 from pydantic import SecretStr
 
+from fauna_rag_scraper.chunking.models import ChunkingManifest
+from fauna_rag_scraper.chunking.service import ChunkingService
 from fauna_rag_scraper.config import ScraperSettings
 from fauna_rag_scraper.downloading.client import PdfDownloader
 from fauna_rag_scraper.downloading.models import DownloadManifest
@@ -325,7 +327,9 @@ def test_download_pipeline_is_idempotent_with_real_minio(
         _delete_all_versions(client, bucket=bucket, prefix=root_prefix)
 
 
-def test_extraction_pipeline_is_idempotent_with_real_minio(tmp_path: Path) -> None:
+def test_extraction_and_chunking_pipeline_is_idempotent_with_real_minio(
+    tmp_path: Path,
+) -> None:
     settings = ScraperSettings()
     bucket = settings.storage_bucket or "fauna-rag"
     endpoint = settings.s3_endpoint_url or "http://127.0.0.1:9000"
@@ -345,7 +349,9 @@ def test_extraction_pipeline_is_idempotent_with_real_minio(tmp_path: Path) -> No
             "storage_download_manifest_prefix": f"{root_prefix}/downloads",
             "storage_processed_prefix": f"{root_prefix}/processed",
             "storage_extraction_manifest_prefix": f"{root_prefix}/extractions",
+            "storage_chunking_manifest_prefix": f"{root_prefix}/chunking",
             "extraction_cache_directory": tmp_path / "extraction-cache",
+            "chunking_cache_directory": tmp_path / "chunking-cache",
             "s3_endpoint_url": endpoint,
             "s3_access_key_id": access_key,
             "s3_secret_access_key": SecretStr(secret_key),
@@ -438,9 +444,39 @@ def test_extraction_pipeline_is_idempotent_with_real_minio(tmp_path: Path) -> No
         assert ExtractionManifest.model_validate_json(version) == first.manifests[0]
         assert ExtractionManifest.model_validate_json(latest) == first.manifests[0]
 
+        chunking_service = ChunkingService(
+            settings=integration_settings,
+            storage=storage,
+            logger=logging.getLogger("minio-chunking-integration"),
+        )
+        first_chunking = _run(chunking_service.run([first.manifests[0]]))
+        second_chunking = _run(chunking_service.run([first.manifests[0]]))
+        forced_chunking = _run(chunking_service.run([first.manifests[0]], force=True))
+
+        assert first_chunking.chunked_count == 1
+        assert first_chunking.chunked_pages == 1
+        assert first_chunking.skipped_pages == 1
+        assert first_chunking.chunk_count == 1
+        assert second_chunking.unchanged_count == 1
+        assert forced_chunking.chunked_count == 1
+        assert forced_chunking.manifests[0] == first_chunking.manifests[0]
+
+        chunks_key = f"{root_prefix}/processed/chunks/{document_id}/{sha256}/v1/v1/chunks.jsonl"
+        chunk_version_key = f"{root_prefix}/chunking/{document_id}/{sha256}/v1/v1.json"
+        chunk_latest_key = f"{root_prefix}/chunking/{document_id}/latest.json"
+        chunks = _run(storage.read_artifact(chunks_key, max_size_bytes=1024 * 1024))
+        chunk_version = _run(storage.read_artifact(chunk_version_key, max_size_bytes=1024 * 1024))
+        chunk_latest = _run(storage.read_artifact(chunk_latest_key, max_size_bytes=1024 * 1024))
+        assert chunks is not None and len(chunks.splitlines()) == 1
+        assert chunk_version is not None and chunk_latest is not None
+        assert ChunkingManifest.model_validate_json(chunk_version) == first_chunking.manifests[0]
+        assert ChunkingManifest.model_validate_json(chunk_latest) == first_chunking.manifests[0]
+
         versions = client.list_object_versions(Bucket=bucket, Prefix=root_prefix)["Versions"]
         assert sum(item["Key"] == pages_key for item in versions) == 1
         assert sum(item["Key"] == version_key for item in versions) == 1
+        assert sum(item["Key"] == chunks_key for item in versions) == 1
+        assert sum(item["Key"] == chunk_version_key for item in versions) == 1
     finally:
         _delete_all_versions(client, bucket=bucket, prefix=root_prefix)
 

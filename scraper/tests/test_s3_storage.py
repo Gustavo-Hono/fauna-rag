@@ -603,6 +603,10 @@ def test_generic_artifact_is_immutable_and_latest_can_overwrite(tmp_path: Path) 
     latest_call = next(call for call in client.put_object_calls if call["Key"] == latest_key)
     assert "IfNoneMatch" not in latest_call
     assert asyncio.run(storage.read_artifact(key, max_size_bytes=100)) == path.read_bytes()
+    downloaded = tmp_path / "downloaded.jsonl"
+    downloaded_state = asyncio.run(storage.download_artifact(key, downloaded))
+    assert downloaded.read_bytes() == path.read_bytes()
+    assert downloaded_state.sha256 == digest
 
 
 def test_generic_artifact_rejects_divergent_collision(tmp_path: Path) -> None:

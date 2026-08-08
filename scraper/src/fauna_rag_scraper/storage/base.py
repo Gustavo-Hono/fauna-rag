@@ -88,6 +88,10 @@ class ExtractionArtifactStorage(ArtifactStorage, Protocol):
         """Obtém metadados neutros de uma chave relativa do bucket."""
         ...
 
+    async def download_artifact(self, key: str, destination: Path) -> StoredArtifact:
+        """Materializa um artefato genérico em arquivo local."""
+        ...
+
     async def read_artifact(self, key: str, *, max_size_bytes: int) -> bytes | None:
         """Lê integralmente um artefato pequeno, aplicando limite de tamanho."""
         ...
