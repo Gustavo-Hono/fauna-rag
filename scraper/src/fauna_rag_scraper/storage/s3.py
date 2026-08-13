@@ -292,6 +292,40 @@ class S3ArtifactStorage:
             raise
         return self._stored_artifact(key, response)
 
+    async def download_artifact(self, key: str, destination: Path) -> StoredArtifact:
+        _validate_artifact_key(key)
+        operation = asyncio.create_task(
+            asyncio.to_thread(self._download_artifact, key, destination)
+        )
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await operation
+            except Exception:
+                pass
+            raise
+
+    def _download_artifact(self, key: str, destination: Path) -> StoredArtifact:
+        try:
+            response = self._client.get_object(Bucket=self._bucket_name, Key=key)
+        except ClientError as error:
+            if _is_not_found(error):
+                raise S3IntegrityError("artefato não foi encontrado") from error
+            raise
+        stored = self._stored_artifact(key, response)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        body = response["Body"]
+        try:
+            with destination.open("wb") as output:
+                while chunk := body.read(1024 * 1024):
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        finally:
+            body.close()
+        return stored
+
     async def read_artifact(self, key: str, *, max_size_bytes: int) -> bytes | None:
         _validate_artifact_key(key)
         if max_size_bytes <= 0:

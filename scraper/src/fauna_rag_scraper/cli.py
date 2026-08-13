@@ -10,6 +10,9 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from fauna_rag_scraper.chunking.io import read_chunking_manifests
+from fauna_rag_scraper.chunking.models import ChunkingManifest
+from fauna_rag_scraper.chunking.service import ChunkingService
 from fauna_rag_scraper.config import ConfigurationError, ScraperSettings, load_sources
 from fauna_rag_scraper.discovery.clients import PatchrightBrowserFetcher, ScraplingStaticFetcher
 from fauna_rag_scraper.discovery.service import DiscoveryService
@@ -111,6 +114,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="remove somente o progresso local e reextrai desde a primeira página",
     )
+
+    chunk = subparsers.add_parser(
+        "chunk",
+        help="divide páginas extraídas em chunks determinísticos e citáveis",
+    )
+    chunk.add_argument(
+        "--input",
+        type=Path,
+        default=Path("data/manifests/documents-extracted.jsonl"),
+        help="snapshot JSONL produzido por extract",
+    )
+    chunk.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/manifests/documents-chunked.jsonl"),
+        help="snapshot local dos manifestos de chunking",
+    )
+    chunk.add_argument(
+        "--document-id",
+        dest="document_ids",
+        action="append",
+        help="limita a execução a um document_id; pode ser repetido",
+    )
+    chunk.add_argument(
+        "--force",
+        action="store_true",
+        help="remove somente o progresso local e recria os chunks desde a primeira página",
+    )
     return parser
 
 
@@ -127,6 +158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_download(args, settings, logger)
         if args.command == "extract":
             return _run_extraction(args, settings, logger)
+        if args.command == "chunk":
+            return _run_chunking(args, settings, logger)
         raise ConfigurationError(f"comando desconhecido: {args.command}")
     except KeyboardInterrupt:
         log_event(logger, logging.WARNING, "run_interrupted")
@@ -314,6 +347,63 @@ def _run_extraction(
     return 0
 
 
+def _run_chunking(
+    args: argparse.Namespace,
+    settings: ScraperSettings,
+    logger: logging.Logger,
+) -> int:
+    extractions = read_extraction_manifests(args.input)
+    extractions = _filter_extraction_manifests(extractions, args.document_ids)
+    if not extractions:
+        raise InputDataError("nenhum documento selecionado para chunking")
+    previous_snapshot = (
+        read_chunking_manifests(args.output, missing_ok=True) if args.document_ids else []
+    )
+    storage = create_artifact_storage(settings)
+    result = asyncio.run(
+        ChunkingService(
+            settings=settings,
+            storage=storage,
+            logger=logger,
+        ).run(extractions, force=bool(args.force))
+    )
+    if result.failed_count > 0 or len(result.manifests) != len(extractions):
+        log_event(
+            logger,
+            logging.ERROR,
+            "chunking_run_failed",
+            attempted_count=result.attempted_count,
+            chunked_count=result.chunked_count,
+            resumed_count=result.resumed_count,
+            unchanged_count=result.unchanged_count,
+            failed_count=result.failed_count,
+        )
+        return 1
+
+    manifests = (
+        _merge_chunking_manifests(previous_snapshot, result.manifests)
+        if args.document_ids
+        else result.manifests
+    )
+    write_models_atomic(args.output, manifests)
+    log_event(
+        logger,
+        logging.INFO,
+        "chunking_run_completed",
+        attempted_count=result.attempted_count,
+        chunked_count=result.chunked_count,
+        resumed_count=result.resumed_count,
+        unchanged_count=result.unchanged_count,
+        chunk_count=result.chunk_count,
+        chunked_pages=result.chunked_pages,
+        skipped_pages=result.skipped_pages,
+        resumed_pages=result.resumed_pages,
+        manifest_count=len(manifests),
+        output=str(args.output),
+    )
+    return 0
+
+
 def _filter_documents(
     documents: list[DiscoveredDocument],
     selected_ids: list[str] | None,
@@ -356,6 +446,29 @@ def _merge_extraction_manifests(
     previous: list[ExtractionManifest],
     current: tuple[ExtractionManifest, ...],
 ) -> tuple[ExtractionManifest, ...]:
+    by_id = {manifest.document_id: manifest for manifest in previous}
+    by_id.update({manifest.document_id: manifest for manifest in current})
+    return tuple(by_id[document_id] for document_id in sorted(by_id))
+
+
+def _filter_extraction_manifests(
+    manifests: list[ExtractionManifest],
+    selected_ids: list[str] | None,
+) -> list[ExtractionManifest]:
+    if not selected_ids:
+        return manifests
+    selected = set(selected_ids)
+    available = {manifest.document_id for manifest in manifests}
+    missing = sorted(selected - available)
+    if missing:
+        raise InputDataError(f"document_id não encontrado: {', '.join(missing)}")
+    return [manifest for manifest in manifests if manifest.document_id in selected]
+
+
+def _merge_chunking_manifests(
+    previous: list[ChunkingManifest],
+    current: tuple[ChunkingManifest, ...],
+) -> tuple[ChunkingManifest, ...]:
     by_id = {manifest.document_id: manifest for manifest in previous}
     by_id.update({manifest.document_id: manifest for manifest in current})
     return tuple(by_id[document_id] for document_id in sorted(by_id))

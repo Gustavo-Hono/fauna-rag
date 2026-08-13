@@ -1,8 +1,8 @@
 # FaunaRAG Brasil
 
 Pipeline de ingestão para uma futura plataforma RAG sobre a fauna brasileira. O repositório segue
-o [PRD](PRD_FaunaRAG_Brasil.md) por marcos e, neste momento, entrega descoberta, download confiável
-e extração incremental das páginas de PDFs oficiais.
+o [PRD](PRD_FaunaRAG_Brasil.md) por marcos e, neste momento, entrega descoberta, download confiável,
+extração incremental e chunking determinístico dos PDFs oficiais.
 
 ```text
 página oficial cadastrada
@@ -22,6 +22,10 @@ PDF por hash + manifesto imutável + latest.json + snapshot JSONL local
         ├─ extract: cache validado + PyMuPDF, uma página por vez
         ▼
 pages.jsonl imutável + manifesto de extração + latest.json + checkpoint local
+        │
+        ├─ chunk: limites por tokens estimados, overlap e metadados citáveis
+        ▼
+chunks.jsonl imutável + manifesto de chunking + latest.json + checkpoint local
 ```
 
 O scraper não recebe URLs arbitrárias. A página inicial, os PDFs, os recursos do navegador e cada
@@ -38,7 +42,8 @@ redirecionamento precisam pertencer à allowlist da fonte em
 | 2 — Storage | Implementado | contrato plug-and-play, MinIO/S3 e GCS, criação condicional e CAS de `latest.json` |
 | 3 — Extração incremental | Implementado | PyMuPDF por página, cache validado, checkpoint local, retomada e artefatos versionados |
 | 3 — Base vetorial | Infra pronta | PostgreSQL 17 + pgvector 0.8.5 no Compose, ainda sem uso pelo pipeline |
-| 4 a 6 — Chunking ao índice | Não iniciado | chunking, embeddings, FAISS/retrieval e vetorização |
+| 4 — Chunking | Implementado | chunks por página, limites/overlap, espécies, IDs determinísticos, retomada e artefatos versionados |
+| 5 e 6 — Embeddings e índice | Não iniciado | Vertex AI, FAISS, retrieval e vetorização ainda não fazem parte do scraper |
 | 7 a 13 — API, frontend e deploy | Não iniciado | retrieval, geração, cache, React, avaliação e Cloud Run |
 
 “Scraper implementado” aqui significa que o fluxo e suas garantias estão no código e possuem
@@ -48,21 +53,23 @@ Google Cloud até esse smoke test ser executado.
 
 ### Validação executada neste workspace
 
-Em 1º de agosto de 2026:
+Em 8 de agosto de 2026:
 
-- a suíte comum coletou 176 testes: 173 passaram e os 3 testes MinIO opt-in foram ignorados;
-- os 3 testes de integração passaram separadamente contra o MinIO real, incluindo extração,
-  reexecução e `--force` convergente sem nova versão dos artefatos imutáveis;
+- a suíte comum coletou 196 testes: 193 passaram e os 3 testes MinIO opt-in foram ignorados;
+- os 3 testes de integração passaram separadamente contra o MinIO real, incluindo download,
+  extração, chunking, reexecução e `--force` convergente sem nova versão dos artefatos imutáveis;
 - `uv sync`, Ruff, o check de formatação, Pyright e `docker compose config --quiet` passaram;
 - a descoberta real do ICMBio respondeu 200 e encontrou os 7 volumes sem fallback de browser;
 - o smoke real baixou os 6.546.815 bytes do Volume V — Anfíbios e extraiu suas 131 páginas em
   sequência: 131 `ok`, nenhuma vazia e nenhuma com falha;
 - a segunda extração do mesmo hash terminou com `extracted_count=0` e `unchanged_count=1`, sem
-  reprocessar páginas.
+  reprocessar páginas;
+- o chunking real desse volume gerou 137 chunks para as 131 páginas, sem páginas ignoradas; a
+  segunda execução terminou com `chunked_count=0` e `unchanged_count=1`.
 
 A página oficial atual funcionou pelo Scrapling estático. O Patchright permanece como fallback e o
 Chromium real passou no smoke local. Sites externos podem mudar; repita os comandos de descoberta,
-download e extração quando quiser validar novamente o corpus.
+download, extração e chunking quando quiser validar novamente o corpus.
 
 O corpus configurado neste momento é a página oficial do Livro Vermelho do ICMBio. Portanto,
 “coleta completa” significa os 7 volumes descobertos nessa página; o scraper não percorre todo o
@@ -74,8 +81,8 @@ comando falha e preserva o último snapshot válido.
 
 Esta ordem acompanha a execução real:
 
-1. [`cli.py`](scraper/src/fauna_rag_scraper/cli.py) — comandos `discover`, `download` e `extract`,
-   composição dos serviços e escrita dos snapshots.
+1. [`cli.py`](scraper/src/fauna_rag_scraper/cli.py) — comandos `discover`, `download`, `extract` e
+   `chunk`, composição dos serviços e escrita dos snapshots.
 2. [`config.py`](scraper/src/fauna_rag_scraper/config.py) e
    [`sources.yaml`](config/sources.yaml) — envs, limites e allowlists.
 3. [`discovery/service.py`](scraper/src/fauna_rag_scraper/discovery/service.py) — orquestração da
@@ -99,7 +106,14 @@ Esta ordem acompanha a execução real:
     [`extraction/extractor.py`](scraper/src/fauna_rag_scraper/extraction/extractor.py) e
     [`extraction/io.py`](scraper/src/fauna_rag_scraper/extraction/io.py) — cache, PyMuPDF e estado
     incremental local.
-11. [`scraper/tests`](scraper/tests) — exemplos executáveis das garantias e dos casos de falha.
+11. [`chunking/service.py`](scraper/src/fauna_rag_scraper/chunking/service.py) e
+    [`chunking/chunker.py`](scraper/src/fauna_rag_scraper/chunking/chunker.py) — retomada,
+    publicação e divisão determinística dentro das páginas físicas.
+12. [`chunking/models.py`](scraper/src/fauna_rag_scraper/chunking/models.py),
+    [`chunking/cache.py`](scraper/src/fauna_rag_scraper/chunking/cache.py) e
+    [`chunking/io.py`](scraper/src/fauna_rag_scraper/chunking/io.py) — contratos, cache da entrada e
+    persistência incremental local.
+13. [`scraper/tests`](scraper/tests) — exemplos executáveis das garantias e dos casos de falha.
 
 Sim: a parte dinâmica está feita com Patchright. Ela só é acionada quando o HTML estático parece
 ser um shell JavaScript e a fonte permite fallback. O navegador bloqueia service workers, recursos
@@ -126,6 +140,7 @@ scraper atual ainda não grava vetores.
 | fallback Patchright | não | precisa do Chromium, não de containers |
 | `download` com backend padrão `s3` | sim | publica PDFs e manifestos no MinIO local |
 | `extract` com backend padrão `s3` | sim | lê o PDF e publica páginas/manifestos no MinIO local |
+| `chunk` com backend padrão `s3` | sim | lê páginas e publica chunks/manifestos no MinIO local |
 | testes `test_minio_integration.py` | sim | exercitam o MinIO real |
 | conferir ou usar pgvector local | sim | PostgreSQL roda no Compose |
 | `download` com backend `gcs` | não | usa bucket e credenciais ADC do Google Cloud |
@@ -284,7 +299,29 @@ original é reutilizado, inclusive seus timestamps. Se páginas, contadores ou i
 divergirem, o comando falha: uma alteração real do algoritmo exige incrementar
 `extraction_version` no código.
 
-### 11. Rode os testes
+### 11. Gere chunks citáveis
+
+O comando consome o snapshot da extração. Cada chunk fica contido em uma única página física e
+mantém a identidade do PDF, o índice de página e o URL de origem:
+
+```powershell
+uv run fauna-rag-scraper chunk `
+  --input data/manifests/documents-extracted.jsonl `
+  --document-id $doc.document_id `
+  --output data/manifests/documents-chunked.jsonl
+```
+
+O progresso é salvo depois de cada página. Um checkpoint válido é retomado automaticamente e os
+chunks já confirmados não são recriados. Repita o comando para confirmar
+`unchanged_count=1`. Com `--force`, somente `chunks.jsonl`, `checkpoint.json` e temporários locais
+da versão são removidos; o cache validado de `pages.jsonl` e os artefatos remotos permanecem.
+
+Uma reexecução forçada converge quando o `chunks.jsonl` possui o mesmo SHA-256 e tamanho e os
+campos determinísticos do manifesto coincidem. Os timestamps originais do manifesto remoto são
+reutilizados. Divergência exige incrementar `chunking_version`; objetos versionados nunca são
+sobrescritos e `latest.json` é sempre a última escrita remota.
+
+### 12. Rode os testes
 
 ```powershell
 uv run ruff check .
@@ -332,14 +369,64 @@ O `pages.jsonl` contém uma linha por página, na ordem física do PDF:
 
 A leitura usa `Page.get_text("blocks", sort=True)` e mantém somente blocos textuais. A normalização
 uniformiza quebras de linha, aplica NFC, remove controles inválidos e espaços no fim das linhas sem
-remover hifens, cabeçalhos, rodapés ou conteúdo útil para citações. Este marco não executa OCR,
-chunking, embeddings ou chamadas a modelos.
+remover hifens, cabeçalhos, rodapés ou conteúdo útil para citações. A extração não executa OCR;
+chunking é um estágio separado e embeddings ou chamadas a modelos ainda não foram implementados.
 
 O checkpoint é exclusivamente local. `pages.jsonl` é sincronizado antes de avançar
 `next_page_index`; se uma queda deixar a última linha parcial, somente essa linha não confirmada é
 descartada. Na retomada, o JSONL é validado do início ao fim e prevalece quando está à frente do
 checkpoint. Checkpoint à frente, corrompido ou pertencente a outro hash/versão causa erro e pode ser
 reiniciado explicitamente com `--force`.
+
+## Contrato do chunking
+
+O `chunks.jsonl` contém os chunks em ordem global. No Marco 4, um chunk nunca atravessa uma página
+física, o que mantém a citação inequívoca e evita misturar espécies entre páginas:
+
+```json
+{
+  "chunk_id": "livro-vermelho-mamiferos-a1b2c3d4e5f6-p0312-c002",
+  "chunk_index": 501,
+  "page_chunk_index": 2,
+  "document_id": "livro-vermelho-mamiferos",
+  "document_sha256": "...",
+  "title": "Livro Vermelho — Mamíferos",
+  "pdf_page_index_start": 311,
+  "pdf_page_index_end": 311,
+  "page_start": 312,
+  "page_end": 312,
+  "printed_page_label": "298",
+  "text": "Trecho do documento...",
+  "text_sha256": "...",
+  "character_count": 846,
+  "estimated_token_count": 173,
+  "source_url": "https://...",
+  "common_names": ["onça-pintada"],
+  "scientific_names": ["Panthera onca"],
+  "section": "AMEAÇAS",
+  "extraction_version": "v1",
+  "chunking_version": "v1"
+}
+```
+
+- `chunk_index` ordena todos os chunks do documento; `page_chunk_index` reinicia em zero por página.
+- O ID combina documento, prefixo do hash, página física one-based e índice local, por isso é
+  determinístico para a mesma entrada, configuração e versão.
+- O limite padrão é alvo de 800, máximo de 900 e overlap de 120 tokens estimados. A estimativa usa
+  uma expressão regular local e determinística, não o tokenizer de um modelo de embeddings.
+- Limites de parágrafo e sentença próximos do alvo são preferidos. O máximo configurado é sempre
+  respeitado e o texto é recortado diretamente da página, sem limpeza agressiva.
+- Nomes científicos são identificados por um padrão binomial conservador. Nomes comuns só são
+  preenchidos quando aparecem em linhas explicitamente rotuladas como nome comum/popular.
+  `section` só é preenchida para títulos curtos predominantemente em maiúsculas; campos incertos
+  permanecem vazios.
+- Páginas `possible_scanned_page` ou `failed` são contabilizadas como ignoradas e não geram chunks.
+  Um documento sem nenhum texto utilizável falha sem publicar um artefato vazio. OCR permanece fora
+  deste marco.
+
+O `source-pages.jsonl` é cacheado e validado por SHA-256 e tamanho. `chunks.jsonl` é sincronizado
+antes de atualizar o checkpoint atômico. Na retomada, uma última linha parcial é removida e chunks
+gravados além do checkpoint são truncados; páginas já confirmadas não são processadas novamente.
 
 ## Infraestrutura Docker
 
@@ -351,8 +438,8 @@ O [`compose.yaml`](compose.yaml) fixa:
 
 As portas estão vinculadas a `127.0.0.1`, e os dados ficam nos volumes nomeados `minio-data` e
 `postgres-data`. O scraper usa a API na porta 9000; abrir o console da porta 9001 é opcional.
-Desligar o Compose não afeta `discover`, mas faz `download` e `extract` com backend padrão falharem
-ao acessar o MinIO.
+Desligar o Compose não afeta `discover`, mas faz `download`, `extract` e `chunk` com backend padrão
+falharem ao acessar o MinIO.
 
 Para parar preservando dados:
 
@@ -391,6 +478,10 @@ orientar build a partir do source; não use essa imagem como decisão de produç
 | `PDF_DOWNLOAD_CHUNK_SIZE_BYTES` | `1048576` | não | chunk de 1 MiB |
 | `DOWNLOAD_TEMP_DIRECTORY` | `data/local-cache/downloads` | não | cache temporário |
 | `EXTRACTION_CACHE_DIRECTORY` | `data/local-cache/extraction` | não | PDF validado e progresso local |
+| `CHUNKING_CACHE_DIRECTORY` | `data/local-cache/chunking` | não | páginas validadas e progresso local do chunking |
+| `CHUNK_TARGET_TOKENS` | `800` | não | tamanho preferido de um chunk |
+| `CHUNK_MAX_TOKENS` | `900` | não | limite rígido de tokens estimados por chunk |
+| `CHUNK_OVERLAP_TOKENS` | `120` | não | tokens estimados repetidos entre chunks adjacentes |
 
 ### Contrato comum de storage
 
@@ -400,8 +491,9 @@ orientar build a partir do source; não use essa imagem como decisão de produç
 | `STORAGE_BUCKET` | `fauna-rag` | sim para download | nome puro, sem esquema/caminho |
 | `STORAGE_RAW_PREFIX` | `raw` | não | prefixo dos PDFs |
 | `STORAGE_DOWNLOAD_MANIFEST_PREFIX` | `manifests/downloads` | não | prefixo dos manifestos |
-| `STORAGE_PROCESSED_PREFIX` | `processed` | não | prefixo das páginas extraídas |
+| `STORAGE_PROCESSED_PREFIX` | `processed` | não | prefixo de páginas e chunks |
 | `STORAGE_EXTRACTION_MANIFEST_PREFIX` | `manifests/extractions` | não | manifestos da extração |
+| `STORAGE_CHUNKING_MANIFEST_PREFIX` | `manifests/chunking` | não | manifestos do chunking |
 | `STORAGE_TIMEOUT_SECONDS` | `120` | não | timeout por operação |
 
 Os aliases `STORAGE_BACKEND`, `S3_BUCKET`, `GCS_BUCKET`, `GCS_RAW_PREFIX`,
@@ -441,8 +533,9 @@ indexação; a extração atual persiste somente arquivos e manifestos.
 ## Troca futura para GCS
 
 A escolha de provider ocorre somente em
-[`storage/factory.py`](scraper/src/fauna_rag_scraper/storage/factory.py). Descoberta, download e
-extração usam o mesmo contrato de artefatos; portanto, não é necessário reescrever o pipeline.
+[`storage/factory.py`](scraper/src/fauna_rag_scraper/storage/factory.py). Descoberta, download,
+extração e chunking usam o mesmo contrato de artefatos; portanto, não é necessário reescrever o
+pipeline.
 
 No `.env`:
 
@@ -487,10 +580,14 @@ Locais:
 data/discoveries/documents-discovered.jsonl
 data/manifests/documents-downloaded.jsonl
 data/manifests/documents-extracted.jsonl
+data/manifests/documents-chunked.jsonl
 data/local-cache/downloads/*.pdf.part
 data/local-cache/extraction/<document_id>/<sha256>/source.pdf
 data/local-cache/extraction/<document_id>/<sha256>/<extraction_version>/pages.jsonl
 data/local-cache/extraction/<document_id>/<sha256>/<extraction_version>/checkpoint.json
+data/local-cache/chunking/<document_id>/<sha256>/<extraction_version>/source-pages.jsonl
+data/local-cache/chunking/<document_id>/<sha256>/<extraction_version>/<chunking_version>/chunks.jsonl
+data/local-cache/chunking/<document_id>/<sha256>/<extraction_version>/<chunking_version>/checkpoint.json
 ```
 
 No backend, com prefixos padrão:
@@ -502,14 +599,18 @@ s3://<bucket>/manifests/downloads/<document_id>/latest.json
 s3://<bucket>/processed/pages/<document_id>/<sha256>/<extraction_version>/pages.jsonl
 s3://<bucket>/manifests/extractions/<document_id>/<sha256>/<extraction_version>.json
 s3://<bucket>/manifests/extractions/<document_id>/latest.json
+s3://<bucket>/processed/chunks/<document_id>/<sha256>/<extraction_version>/<chunking_version>/chunks.jsonl
+s3://<bucket>/manifests/chunking/<document_id>/<sha256>/<extraction_version>/<chunking_version>.json
+s3://<bucket>/manifests/chunking/<document_id>/latest.json
 ```
 
 No GCS, a estrutura é igual e o esquema da URI muda para `gs://`.
 
-O PDF, `pages.jsonl` e os manifestos identificados por SHA/versão são imutáveis. Os ponteiros
-`latest.json` podem mudar; o de download mantém o CAS existente e o da extração é gravado somente
-depois que páginas e manifesto versionado foram escritos e validados. Uma colisão versionada só é
-aceita quando tamanho e hash, além dos campos determinísticos do manifesto, continuam coerentes.
+O PDF, `pages.jsonl`, `chunks.jsonl` e os manifestos identificados por SHA/versão são imutáveis. Os
+ponteiros `latest.json` podem mudar; o de download mantém o CAS existente, enquanto os de extração
+e chunking são gravados somente depois que seus dados e manifestos versionados foram escritos e
+validados. Uma colisão versionada só é aceita quando tamanho e hash, além dos campos determinísticos
+do manifesto, continuam coerentes.
 
 ## Testes
 
@@ -527,7 +628,12 @@ test_extraction_extractor.py índices físicos, labels, texto, página vazia e n
 test_extraction_io.py        JSONL incremental, linha parcial, checkpoint e reconciliação
 test_extraction_service.py   retomada, falhas isoladas, publicação e idempotência semântica
 test_extraction_cli.py       seleção, `--force`, snapshot e códigos de saída
-test_minio_integration.py    download e extração contra container real, opt-in
+test_chunking_chunker.py     limites, overlap, parágrafos, espécies e determinismo
+test_chunking_cache.py       cache de páginas por hash/tamanho e temporários
+test_chunking_io.py          JSONL incremental, linha parcial, checkpoint e reconciliação
+test_chunking_service.py     retomada, páginas ignoradas, publicação e idempotência semântica
+test_chunking_cli.py         seleção, `--force`, snapshot e códigos de saída
+test_minio_integration.py    download, extração e chunking contra container real, opt-in
 test_cli.py                  códigos de saída, seleção e snapshots
 ```
 
@@ -544,6 +650,11 @@ uv run pytest scraper/tests/test_clients.py `
   scraper/tests/test_extraction_io.py `
   scraper/tests/test_extraction_service.py `
   scraper/tests/test_extraction_cli.py `
+  scraper/tests/test_chunking_chunker.py `
+  scraper/tests/test_chunking_cache.py `
+  scraper/tests/test_chunking_io.py `
+  scraper/tests/test_chunking_service.py `
+  scraper/tests/test_chunking_cli.py `
   scraper/tests/test_cli.py
 ```
 

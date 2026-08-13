@@ -10,6 +10,7 @@ import google_crc32c
 import pymupdf
 
 from fauna_rag_scraper.downloading.models import DownloadManifest
+from fauna_rag_scraper.extraction.models import ExtractedPage, ExtractionManifest
 from fauna_rag_scraper.storage.base import (
     StoredArtifact,
     StoredDownloadManifest,
@@ -74,6 +75,49 @@ def download_manifest(payload: bytes, **updates: Any) -> DownloadManifest:
     return DownloadManifest.model_validate(values)
 
 
+def extracted_pages_payload(pages: list[ExtractedPage]) -> bytes:
+    return ("".join(f"{page.model_dump_json()}\n" for page in pages)).encode("utf-8")
+
+
+def extraction_manifest(
+    download: DownloadManifest,
+    pages: list[ExtractedPage],
+    *,
+    pages_key: str | None = None,
+) -> ExtractionManifest:
+    payload = extracted_pages_payload(pages)
+    key = pages_key or (f"processed/pages/{download.document_id}/{download.sha256}/v1/pages.jsonl")
+    instant = datetime(2026, 8, 1, 13, tzinfo=UTC)
+    failed = sum(page.extraction_status == "failed" for page in pages)
+    return ExtractionManifest(
+        source_id=download.source_id,
+        document_id=download.document_id,
+        document_sha256=download.sha256,
+        title=download.title,
+        publisher=download.publisher,
+        source_page_url=download.source_page_url,
+        pdf_url=download.pdf_url,
+        pdf_storage_provider=download.storage_provider,
+        pdf_storage_uri=download.storage_uri,
+        pdf_storage_version_token=download.storage_version_token,
+        pdf_storage_etag=download.storage_etag,
+        pdf_storage_crc32c=download.storage_crc32c,
+        pdf_content_length=download.content_length,
+        extraction_version="v1",
+        status="completed_with_errors" if failed else "completed",
+        total_pages=len(pages),
+        successful_pages=sum(page.extraction_status == "ok" for page in pages),
+        empty_pages=sum(page.extraction_status == "possible_scanned_page" for page in pages),
+        failed_pages=failed,
+        pages_storage_provider="s3",
+        pages_storage_uri=f"s3://test-bucket/{key}",
+        pages_sha256=hashlib.sha256(payload).hexdigest(),
+        pages_content_length=len(payload),
+        started_at=instant,
+        completed_at=instant,
+    )
+
+
 class MemoryArtifactStorage:
     def __init__(self, manifest: DownloadManifest, pdf: bytes) -> None:
         self.manifest = manifest
@@ -83,6 +127,7 @@ class MemoryArtifactStorage:
         self.sha256s: dict[str, str] = {}
         self.uploads: list[tuple[str, bool]] = []
         self.download_count = 0
+        self.artifact_download_count = 0
 
     async def get_download_manifest(self, document_id: str) -> StoredDownloadManifest | None:
         if document_id != self.manifest.document_id:
@@ -129,6 +174,16 @@ class MemoryArtifactStorage:
             content_type=self.content_types[key],
         )
 
+    async def download_artifact(self, key: str, destination: Path) -> StoredArtifact:
+        payload = self.objects.get(key)
+        if payload is None:
+            raise RuntimeError("missing artifact")
+        self.artifact_download_count += 1
+        destination.write_bytes(payload)
+        stored = await self.get_artifact(key)
+        assert stored is not None
+        return stored
+
     async def read_artifact(self, key: str, *, max_size_bytes: int) -> bytes | None:
         payload = self.objects.get(key)
         if payload is not None and len(payload) > max_size_bytes:
@@ -158,6 +213,17 @@ class MemoryArtifactStorage:
         stored = await self.get_artifact(key)
         assert stored is not None
         return stored
+
+    def seed_artifact(
+        self,
+        key: str,
+        payload: bytes,
+        *,
+        content_type: str = "application/x-ndjson; charset=utf-8",
+    ) -> None:
+        self.objects[key] = payload
+        self.content_types[key] = content_type
+        self.sha256s[key] = hashlib.sha256(payload).hexdigest()
 
     def _stored_pdf(self) -> StoredPdf:
         return StoredPdf(

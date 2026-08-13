@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import AliasChoices, Field, SecretStr, ValidationError, field_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from fauna_rag_scraper.models import SourceConfig, SourcesConfig
@@ -75,6 +82,10 @@ class ScraperSettings(BaseSettings):
         default="manifests/extractions",
         validation_alias="STORAGE_EXTRACTION_MANIFEST_PREFIX",
     )
+    storage_chunking_manifest_prefix: str = Field(
+        default="manifests/chunking",
+        validation_alias="STORAGE_CHUNKING_MANIFEST_PREFIX",
+    )
     storage_timeout_seconds: float = Field(
         default=120.0,
         gt=0,
@@ -133,6 +144,28 @@ class ScraperSettings(BaseSettings):
         default=Path("data/local-cache/extraction"),
         validation_alias="EXTRACTION_CACHE_DIRECTORY",
     )
+    chunking_cache_directory: Path = Field(
+        default=Path("data/local-cache/chunking"),
+        validation_alias="CHUNKING_CACHE_DIRECTORY",
+    )
+    chunk_target_tokens: int = Field(
+        default=800,
+        ge=32,
+        le=4096,
+        validation_alias="CHUNK_TARGET_TOKENS",
+    )
+    chunk_max_tokens: int = Field(
+        default=900,
+        ge=32,
+        le=4096,
+        validation_alias="CHUNK_MAX_TOKENS",
+    )
+    chunk_overlap_tokens: int = Field(
+        default=120,
+        ge=0,
+        le=1024,
+        validation_alias="CHUNK_OVERLAP_TOKENS",
+    )
 
     @field_validator("log_level")
     @classmethod
@@ -152,6 +185,7 @@ class ScraperSettings(BaseSettings):
         "storage_download_manifest_prefix",
         "storage_processed_prefix",
         "storage_extraction_manifest_prefix",
+        "storage_chunking_manifest_prefix",
     )
     @classmethod
     def normalize_storage_prefix(cls, value: str) -> str:
@@ -177,6 +211,14 @@ class ScraperSettings(BaseSettings):
             normalized = value.strip()
             return normalized or None
         return value
+
+    @model_validator(mode="after")
+    def validate_chunking_limits(self) -> ScraperSettings:
+        if self.chunk_target_tokens > self.chunk_max_tokens:
+            raise ValueError("CHUNK_TARGET_TOKENS não pode exceder CHUNK_MAX_TOKENS")
+        if self.chunk_overlap_tokens >= self.chunk_target_tokens:
+            raise ValueError("CHUNK_OVERLAP_TOKENS deve ser menor que CHUNK_TARGET_TOKENS")
+        return self
 
     def require_storage_bucket(self) -> str:
         if self.storage_bucket is None:
