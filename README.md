@@ -1,8 +1,9 @@
 # FaunaRAG Brasil
 
-Pipeline de ingestão para uma futura plataforma RAG sobre a fauna brasileira. O repositório segue
-o [PRD](PRD_FaunaRAG_Brasil.md) por marcos e, neste momento, entrega descoberta, download confiável,
-extração incremental e chunking determinístico dos PDFs oficiais.
+Pipeline de ingestão e retrieval para uma plataforma RAG sobre a fauna brasileira. O repositório
+segue o [PRD](PRD_FaunaRAG_Brasil.md) por marcos e, neste momento, entrega descoberta, download
+confiável, extração incremental, chunking determinístico, embeddings, índice FAISS e busca semântica
+dos PDFs oficiais.
 
 ```text
 página oficial cadastrada
@@ -26,6 +27,18 @@ pages.jsonl imutável + manifesto de extração + latest.json + checkpoint local
         ├─ chunk: limites por tokens estimados, overlap e metadados citáveis
         ▼
 chunks.jsonl imutável + manifesto de chunking + latest.json + checkpoint local
+        │
+        ├─ embed: batches REST + Vertex AI + retry transitório
+        ▼
+embeddings.jsonl imutável + manifesto de embeddings + latest.json + checkpoint local
+        │
+        ├─ index: validação alinhada + normalização em batches + FAISS exato
+        ▼
+knowledge.index + chunks.jsonl + vector-map.jsonl + manifesto versionado + latest.json
+        │
+        ├─ backend: cache local validado + RETRIEVAL_QUERY + busca cosseno
+        ▼
+GET /health + POST /api/retrieval/search
 ```
 
 O scraper não recebe URLs arbitrárias. A página inicial, os PDFs, os recursos do navegador e cada
@@ -43,8 +56,10 @@ redirecionamento precisam pertencer à allowlist da fonte em
 | 3 — Extração incremental | Implementado | PyMuPDF por página, cache validado, checkpoint local, retomada e artefatos versionados |
 | 3 — Base vetorial | Infra pronta | PostgreSQL 17 + pgvector 0.8.5 no Compose, ainda sem uso pelo pipeline |
 | 4 — Chunking | Implementado | chunks por página, limites/overlap, espécies, IDs determinísticos, retomada e artefatos versionados |
-| 5 e 6 — Embeddings e índice | Não iniciado | Vertex AI, FAISS, retrieval e vetorização ainda não fazem parte do scraper |
-| 7 a 13 — API, frontend e deploy | Não iniciado | retrieval, geração, cache, React, avaliação e Cloud Run |
+| 5 — Embeddings | Implementado | Vertex AI REST, batches, retry transitório, dimensão validada, retomada e artefatos versionados |
+| 6 — Índice | Implementado | FAISS exato por cosseno, corpus versionado, mapa vetorial e publicação validada |
+| 7 — Backend retrieval | Implementado | FastAPI, startup validado, `RETRIEVAL_QUERY`, filtros e busca FAISS |
+| 8 a 13 — Geração, cache, frontend e deploy | Não iniciado | Gemini, cache, React, avaliação e Cloud Run |
 
 “Scraper implementado” aqui significa que o fluxo e suas garantias estão no código e possuem
 testes unitários. A validação real do MinIO é opt-in e está descrita abaixo. O adapter GCS está
@@ -53,11 +68,12 @@ Google Cloud até esse smoke test ser executado.
 
 ### Validação executada neste workspace
 
-Em 8 de agosto de 2026:
+Em 12 de agosto de 2026:
 
-- a suíte comum coletou 196 testes: 193 passaram e os 3 testes MinIO opt-in foram ignorados;
+- a suíte comum coletou 551 testes: 548 passaram e os 3 testes MinIO opt-in foram ignorados;
 - os 3 testes de integração passaram separadamente contra o MinIO real, incluindo download,
-  extração, chunking, reexecução e `--force` convergente sem nova versão dos artefatos imutáveis;
+  extração, chunking, embeddings com cliente Vertex falso, índice FAISS, retrieval após download,
+  reexecução e `--force` convergente sem nova versão dos artefatos imutáveis;
 - `uv sync`, Ruff, o check de formatação, Pyright e `docker compose config --quiet` passaram;
 - a descoberta real do ICMBio respondeu 200 e encontrou os 7 volumes sem fallback de browser;
 - o smoke real baixou os 6.546.815 bytes do Volume V — Anfíbios e extraiu suas 131 páginas em
@@ -65,11 +81,14 @@ Em 8 de agosto de 2026:
 - a segunda extração do mesmo hash terminou com `extracted_count=0` e `unchanged_count=1`, sem
   reprocessar páginas;
 - o chunking real desse volume gerou 137 chunks para as 131 páginas, sem páginas ignoradas; a
-  segunda execução terminou com `chunked_count=0` e `unchanged_count=1`.
+  segunda execução terminou com `chunked_count=0` e `unchanged_count=1`;
+- o contrato Vertex AI foi validado por transporte HTTP falso. Nenhuma chamada real cobrada foi
+executada sem projeto e ADC explicitamente preparados; por isso, não há snapshot real
+`documents-embedded.jsonl` nem smoke CLI de um índice do corpus oficial neste workspace.
 
 A página oficial atual funcionou pelo Scrapling estático. O Patchright permanece como fallback e o
 Chromium real passou no smoke local. Sites externos podem mudar; repita os comandos de descoberta,
-download, extração e chunking quando quiser validar novamente o corpus.
+download, extração, chunking, embeddings e indexação quando quiser validar novamente o corpus.
 
 O corpus configurado neste momento é a página oficial do Livro Vermelho do ICMBio. Portanto,
 “coleta completa” significa os 7 volumes descobertos nessa página; o scraper não percorre todo o
@@ -81,8 +100,8 @@ comando falha e preserva o último snapshot válido.
 
 Esta ordem acompanha a execução real:
 
-1. [`cli.py`](scraper/src/fauna_rag_scraper/cli.py) — comandos `discover`, `download`, `extract` e
-   `chunk`, composição dos serviços e escrita dos snapshots.
+1. [`cli.py`](scraper/src/fauna_rag_scraper/cli.py) — comandos `discover`, `download`, `extract`,
+   `chunk`, `embed` e `index`, composição dos serviços e escrita dos snapshots.
 2. [`config.py`](scraper/src/fauna_rag_scraper/config.py) e
    [`sources.yaml`](config/sources.yaml) — envs, limites e allowlists.
 3. [`discovery/service.py`](scraper/src/fauna_rag_scraper/discovery/service.py) — orquestração da
@@ -113,7 +132,26 @@ Esta ordem acompanha a execução real:
     [`chunking/cache.py`](scraper/src/fauna_rag_scraper/chunking/cache.py) e
     [`chunking/io.py`](scraper/src/fauna_rag_scraper/chunking/io.py) — contratos, cache da entrada e
     persistência incremental local.
-13. [`scraper/tests`](scraper/tests) — exemplos executáveis das garantias e dos casos de falha.
+13. [`embeddings/service.py`](scraper/src/fauna_rag_scraper/embeddings/service.py) e
+    [`embeddings/client.py`](scraper/src/fauna_rag_scraper/embeddings/client.py) — batches,
+    retry transitório, retomada e contrato REST do Vertex AI.
+14. [`embeddings/models.py`](scraper/src/fauna_rag_scraper/embeddings/models.py),
+    [`embeddings/cache.py`](scraper/src/fauna_rag_scraper/embeddings/cache.py) e
+    [`embeddings/io.py`](scraper/src/fauna_rag_scraper/embeddings/io.py) — vetores, cache dos chunks
+    e estado incremental local.
+15. [`indexing/service.py`](scraper/src/fauna_rag_scraper/indexing/service.py) e
+    [`indexing/builder.py`](scraper/src/fauna_rag_scraper/indexing/builder.py) — identidade do corpus,
+    FAISS, validação por download e publicação.
+16. [`indexing/models.py`](scraper/src/fauna_rag_scraper/indexing/models.py) e
+    [`indexing/cache.py`](scraper/src/fauna_rag_scraper/indexing/cache.py) — contrato versionado,
+    mapa vetorial e entradas locais validadas.
+17. [`retrieval/loader.py`](backend/src/fauna_rag_api/retrieval/loader.py) e
+    [`retrieval/service.py`](backend/src/fauna_rag_api/retrieval/service.py) — carregamento seguro,
+    embedding da pergunta e busca exata no corpus.
+18. [`main.py`](backend/src/fauna_rag_api/main.py) e [`schemas.py`](backend/src/fauna_rag_api/schemas.py)
+    — lifespan, health check e contrato HTTP do backend.
+19. [`backend/tests`](backend/tests) e [`scraper/tests`](scraper/tests) — exemplos executáveis das
+    garantias e dos casos de falha.
 
 Sim: a parte dinâmica está feita com Patchright. Ela só é acionada quando o HTML estático parece
 ser um shell JavaScript e a fonte permite fallback. O navegador bloqueia service workers, recursos
@@ -128,8 +166,9 @@ explícito.
 - Docker Desktop com o engine Linux apenas para MinIO/pgvector;
 - Chromium do Patchright apenas quando uma fonte realmente acionar o fallback JavaScript.
 
-GCP não é necessário para o fluxo local com MinIO. PostgreSQL/pgvector já sobe localmente, mas o
-scraper atual ainda não grava vetores.
+GCP não é necessário até o comando `chunk` quando o storage local é MinIO. `embed` sempre requer
+um projeto com Vertex AI habilitado e ADC; o storage dos resultados ainda pode ser MinIO ou GCS.
+PostgreSQL/pgvector não é usado pelo pipeline atual.
 
 ## Preciso ativar o Docker Compose?
 
@@ -141,6 +180,7 @@ scraper atual ainda não grava vetores.
 | `download` com backend padrão `s3` | sim | publica PDFs e manifestos no MinIO local |
 | `extract` com backend padrão `s3` | sim | lê o PDF e publica páginas/manifestos no MinIO local |
 | `chunk` com backend padrão `s3` | sim | lê páginas e publica chunks/manifestos no MinIO local |
+| `embed` com backend padrão `s3` | sim | publica no MinIO; também acessa Vertex AI pela internet |
 | testes `test_minio_integration.py` | sim | exercitam o MinIO real |
 | conferir ou usar pgvector local | sim | PostgreSQL roda no Compose |
 | `download` com backend `gcs` | não | usa bucket e credenciais ADC do Google Cloud |
@@ -321,7 +361,86 @@ campos determinísticos do manifesto coincidem. Os timestamps originais do manif
 reutilizados. Divergência exige incrementar `chunking_version`; objetos versionados nunca são
 sobrescritos e `latest.json` é sempre a última escrita remota.
 
-### 12. Rode os testes
+### 12. Gere embeddings no Vertex AI
+
+Habilite a API Vertex AI no projeto e configure Application Default Credentials. Para o corpus em
+português, o padrão é `text-multilingual-embedding-002`, com 768 dimensões e task type
+`RETRIEVAL_DOCUMENT`:
+
+```powershell
+$env:GOOGLE_CLOUD_PROJECT = "seu-projeto-gcp"
+gcloud auth application-default login
+
+uv run fauna-rag-scraper embed `
+  --input data/manifests/documents-chunked.jsonl `
+  --document-id $doc.document_id `
+  --output data/manifests/documents-embedded.jsonl
+```
+
+O comando envia batches sequenciais de até cinco chunks e mantém somente o lote atual em memória.
+`autoTruncate=false`: um chunk que exceda o limite do modelo falha em vez de gerar um vetor parcial.
+Timeout, falha de transporte, HTTP 408/429 e 5xx usam backoff exponencial; erros permanentes não são
+repetidos. O texto e os vetores nunca aparecem nos logs.
+
+Depois de cada batch, `embeddings.jsonl` é sincronizado e o checkpoint local é atualizado
+atomicamente. Repetir o comando retorna `unchanged` sem resolver ADC ou chamar o Vertex AI. Com
+`--force`, apenas o progresso local do modelo/versão é removido; o cache de chunks e os artefatos
+remotos permanecem. Divergência de vetor exige incrementar `embedding_version`.
+
+### 13. Construa o índice FAISS do corpus
+
+O comando consome os manifestos de embeddings, exige modelo, dimensão e versões homogêneas e gera
+um índice exato por similaridade de cosseno:
+
+```powershell
+uv run fauna-rag-scraper index `
+  --input data/manifests/documents-embedded.jsonl `
+  --output data/manifests/knowledge-index.json
+```
+
+Use `--document-id` apenas para construir deliberadamente um corpus parcial. Os documentos são
+ordenados por ID e a identidade `corpus-<hash>` deriva dos hashes e versões das entradas, portanto
+a ordem do snapshot não muda o resultado. Os vetores são normalizados em batches e adicionados a
+um `IndexFlatIP`; o scraper não mantém uma matriz Python com todo o corpus.
+
+Depois de publicar `knowledge.index`, `chunks.jsonl` e `vector-map.jsonl` imutáveis, o comando baixa
+o índice novamente, valida SHA-256/tamanho e o reconstrói com FAISS. Só então publica o manifesto
+versionado e atualiza `latest.json` por último. Uma repetição retorna `unchanged`; `--force` remove
+somente o build local, mantém as entradas cacheadas e deve convergir para os artefatos remotos já
+existentes. Divergência exige incrementar `index_version`.
+
+### 14. Inicie e consulte o backend de retrieval
+
+O backend lê `indexes/knowledge/latest.json` no startup, valida e materializa os três artefatos em
+cache local, reconstrói o FAISS e confere o alinhamento integral entre posição vetorial,
+`vector-map.jsonl` e `TextChunk`. Ele só responde como pronto depois que o índice e o cliente de
+embedding são compatíveis em modelo e dimensão.
+
+```powershell
+uv run fauna-rag-api
+```
+
+Em outro terminal:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+
+Invoke-RestMethod `
+  -Method Post `
+  -Uri http://127.0.0.1:8000/api/retrieval/search `
+  -ContentType "application/json" `
+  -Body '{"question":"Quais são as ameaças à onça-pintada?","top_k":5}'
+```
+
+A busca usa o mesmo modelo e dimensão registrados no manifesto, mas envia a pergunta com
+`task_type=RETRIEVAL_QUERY`, normaliza o vetor para L2 e consulta o `IndexFlatIP`. Cada hit contém
+score, posição FAISS e o chunk citável completo. `filters.document_ids` é opcional; IDs ausentes do
+corpus são rejeitados. Perguntas e textos recuperados não são incluídos nos logs.
+
+O Marco 7 não chama Gemini, não monta resposta, não implementa cache exato/semântico e não seleciona
+o contexto final de geração. Essas responsabilidades começam nos marcos seguintes.
+
+### 15. Rode os testes
 
 ```powershell
 uv run ruff check .
@@ -338,7 +457,7 @@ uv run pytest scraper/tests/test_minio_integration.py -q
 Remove-Item Env:RUN_MINIO_INTEGRATION
 ```
 
-A suíte comum não acessa internet, Chromium, MinIO nem GCS.
+A suíte comum não acessa internet, Chromium, Vertex AI, MinIO nem GCS.
 
 ## Contrato da extração
 
@@ -370,7 +489,7 @@ O `pages.jsonl` contém uma linha por página, na ordem física do PDF:
 A leitura usa `Page.get_text("blocks", sort=True)` e mantém somente blocos textuais. A normalização
 uniformiza quebras de linha, aplica NFC, remove controles inválidos e espaços no fim das linhas sem
 remover hifens, cabeçalhos, rodapés ou conteúdo útil para citações. A extração não executa OCR;
-chunking é um estágio separado e embeddings ou chamadas a modelos ainda não foram implementados.
+chunking e embeddings são estágios separados.
 
 O checkpoint é exclusivamente local. `pages.jsonl` é sincronizado antes de avançar
 `next_page_index`; se uma queda deixar a última linha parcial, somente essa linha não confirmada é
@@ -428,6 +547,76 @@ O `source-pages.jsonl` é cacheado e validado por SHA-256 e tamanho. `chunks.jso
 antes de atualizar o checkpoint atômico. Na retomada, uma última linha parcial é removida e chunks
 gravados além do checkpoint são truncados; páginas já confirmadas não são processadas novamente.
 
+## Contrato dos embeddings
+
+O `embeddings.jsonl` contém uma linha por chunk e não duplica o texto original:
+
+```json
+{
+  "chunk_id": "livro-vermelho-mamiferos-a1b2c3d4e5f6-p0312-c002",
+  "chunk_index": 501,
+  "document_id": "livro-vermelho-mamiferos",
+  "document_sha256": "...",
+  "text_sha256": "...",
+  "embedding": [0.0123, -0.0456, 0.0789],
+  "embedding_dimensions": 768,
+  "embedding_provider": "vertex_ai",
+  "embedding_model": "text-multilingual-embedding-002",
+  "embedding_task_type": "RETRIEVAL_DOCUMENT",
+  "token_count": 173,
+  "truncated": false,
+  "extraction_version": "v1",
+  "chunking_version": "v1",
+  "embedding_version": "v1"
+}
+```
+
+- `chunk_id`, `chunk_index` e `text_sha256` ligam o vetor ao chunk imutável que o originou.
+- Todo vetor deve ter exatamente `embedding_dimensions` valores finitos; `NaN`, infinito, dimensão
+  divergente, resposta fora de ordem ou truncamento são rejeitados.
+- `embedding_model` identifica o modelo publicado do Vertex AI; `embedding_version` identifica o
+  contrato e o algoritmo deste estágio. Modelo, dimensão e ambas as versões participam da
+  idempotência.
+- O modelo padrão aceita lotes de cinco. Para `gemini-embedding-*`, o cliente reduz automaticamente
+  o lote para uma entrada conforme o limite atual da API REST.
+- `request_count` no checkpoint e no manifesto conta batches concluídos. Tokens e caracteres de
+  entrada são acumulados para observabilidade básica, mas nenhum preço em USD é fixado no código.
+
+O cache local valida `chunks.jsonl` por URI, provider, SHA-256 e tamanho. Se uma interrupção ocorrer
+depois do JSONL e antes do checkpoint, as linhas não confirmadas são truncadas na retomada. Um
+checkpoint incompatível com hash, modelo, dimensão ou versão falha de forma segura.
+
+O endpoint REST segue a documentação oficial de
+[embeddings de texto no Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/get-text-embeddings)
+e usa ADC com o escopo `cloud-platform`. Para corpus e consultas serem comparáveis, este estágio usa
+`RETRIEVAL_DOCUMENT`; o backend futuro deverá usar `RETRIEVAL_QUERY` para perguntas.
+
+## Contrato do índice de conhecimento
+
+O Marco 6 consolida o corpus em quatro artefatos alinhados pela mesma ordem global:
+
+- `knowledge.index`: `IndexFlatIP` com embeddings `float32` normalizados para norma L2 igual a 1;
+- `chunks.jsonl`: cópia validada dos `TextChunk`, ordenada por `document_id` e `chunk_index`;
+- `vector-map.jsonl`: uma linha por posição FAISS, com `vector_index`, `chunk_id`, documento, hash e
+  `text_sha256`;
+- `manifest.json`: identidade do corpus, contrato do embedding, contadores e hash/tamanho/URI dos
+  três artefatos anteriores.
+
+Com vetores normalizados, inner product equivale à similaridade de cosseno. `IndexFlatIP` mantém
+busca exata e dispensa treinamento, uma escolha intencional para o corpus de portfólio. A consulta
+e o embedding `RETRIEVAL_QUERY` pertencem ao Marco 7 e não são executados pelo comando `index`.
+
+Durante o build, `chunks.jsonl` e `embeddings.jsonl` são percorridos lado a lado. ID, posição, hash
+do texto, documento, versões, modelo e dimensão precisam coincidir; vetor zero, valor não finito,
+linha excedente ou lacuna falham antes do manifesto. O FAISS mantém o próprio índice em memória,
+mas o scraper materializa apenas um batch de vetores por vez.
+
+`corpus_version` é derivado de um SHA-256 canônico dos documentos e de seus artefatos de entrada.
+`index_version=knowledge-v1` identifica o algoritmo e o formato. Os quatro objetos versionados são
+imutáveis; timestamps não participam da convergência, e `latest.json` é o único objeto substituível.
+Não há checkpoint deste estágio: uma interrupção descarta/reconstrói somente o build local e nunca
+regenera embeddings.
+
 ## Infraestrutura Docker
 
 O [`compose.yaml`](compose.yaml) fixa:
@@ -438,8 +627,8 @@ O [`compose.yaml`](compose.yaml) fixa:
 
 As portas estão vinculadas a `127.0.0.1`, e os dados ficam nos volumes nomeados `minio-data` e
 `postgres-data`. O scraper usa a API na porta 9000; abrir o console da porta 9001 é opcional.
-Desligar o Compose não afeta `discover`, mas faz `download`, `extract` e `chunk` com backend padrão
-falharem ao acessar o MinIO.
+Desligar o Compose não afeta `discover`, mas faz `download`, `extract`, `chunk` e `embed` com backend
+padrão falharem ao acessar o MinIO.
 
 Para parar preservando dados:
 
@@ -482,6 +671,21 @@ orientar build a partir do source; não use essa imagem como decisão de produç
 | `CHUNK_TARGET_TOKENS` | `800` | não | tamanho preferido de um chunk |
 | `CHUNK_MAX_TOKENS` | `900` | não | limite rígido de tokens estimados por chunk |
 | `CHUNK_OVERLAP_TOKENS` | `120` | não | tokens estimados repetidos entre chunks adjacentes |
+| `EMBEDDING_CACHE_DIRECTORY` | `data/local-cache/embeddings` | não | chunks validados e progresso dos embeddings |
+| `VERTEX_AI_LOCATION` | `us-central1` | não | região do endpoint REST |
+| `EMBEDDING_MODEL` | `text-multilingual-embedding-002` | não | modelo publicado do Vertex AI |
+| `EMBEDDING_DIMENSIONS` | `768` | não | dimensão esperada e solicitada |
+| `EMBEDDING_BATCH_SIZE` | `5` | não | máximo de chunks por requisição |
+| `EMBEDDING_REQUEST_TIMEOUT_SECONDS` | `60` | não | timeout de cada batch |
+| `EMBEDDING_MAX_ATTEMPTS` | `3` | não | tentativas somente para falhas transitórias |
+| `EMBEDDING_RETRY_BASE_SECONDS` | `1` | não | base do backoff exponencial |
+| `INDEXING_CACHE_DIRECTORY` | `data/local-cache/indexing` | não | entradas validadas e build local do índice |
+| `INDEX_BUILD_BATCH_SIZE` | `256` | não | vetores normalizados e adicionados ao FAISS por lote |
+| `API_HOST` | `127.0.0.1` | não | interface em que o Uvicorn escuta |
+| `API_PORT` | `8000` | não | porta HTTP do backend |
+| `RETRIEVAL_CACHE_DIRECTORY` | `data/local-cache/retrieval` | não | cópia validada do corpus carregado pela API |
+| `RETRIEVAL_TOP_K` | `20` | não | quantidade padrão de candidatos retornados |
+| `MIN_RETRIEVAL_SCORE` | `0.0` | não | menor similaridade cosseno aceita |
 
 ### Contrato comum de storage
 
@@ -491,14 +695,16 @@ orientar build a partir do source; não use essa imagem como decisão de produç
 | `STORAGE_BUCKET` | `fauna-rag` | sim para download | nome puro, sem esquema/caminho |
 | `STORAGE_RAW_PREFIX` | `raw` | não | prefixo dos PDFs |
 | `STORAGE_DOWNLOAD_MANIFEST_PREFIX` | `manifests/downloads` | não | prefixo dos manifestos |
-| `STORAGE_PROCESSED_PREFIX` | `processed` | não | prefixo de páginas e chunks |
+| `STORAGE_PROCESSED_PREFIX` | `processed` | não | prefixo de páginas, chunks e embeddings |
 | `STORAGE_EXTRACTION_MANIFEST_PREFIX` | `manifests/extractions` | não | manifestos da extração |
 | `STORAGE_CHUNKING_MANIFEST_PREFIX` | `manifests/chunking` | não | manifestos do chunking |
+| `STORAGE_EMBEDDING_MANIFEST_PREFIX` | `manifests/embeddings` | não | manifestos dos embeddings |
+| `STORAGE_KNOWLEDGE_INDEX_PREFIX` | `indexes/knowledge` | não | versões imutáveis do índice e seu `latest.json` |
 | `STORAGE_TIMEOUT_SECONDS` | `120` | não | timeout por operação |
 
 Os aliases `STORAGE_BACKEND`, `S3_BUCKET`, `GCS_BUCKET`, `GCS_RAW_PREFIX`,
-`GCS_DOWNLOAD_MANIFEST_PREFIX` e `GCS_TIMEOUT_SECONDS` continuam aceitos para compatibilidade,
-mas novos ambientes devem usar os nomes comuns.
+`GCS_DOWNLOAD_MANIFEST_PREFIX`, `GCS_KNOWLEDGE_INDEX_PREFIX` e `GCS_TIMEOUT_SECONDS` continuam
+aceitos para compatibilidade, mas novos ambientes devem usar os nomes comuns.
 
 ### MinIO/S3
 
@@ -517,6 +723,17 @@ O adapter usa a interface S3 padrão. Para AWS S3, defina `S3_ENDPOINT_URL=` exp
 `S3_ADDRESSING_STYLE=auto` e prefira a cadeia normal de credenciais/IAM em vez de segredos no
 arquivo.
 
+### Google Cloud e Vertex AI
+
+| Variável | Padrão no exemplo | Uso |
+| --- | --- | --- |
+| `GOOGLE_CLOUD_PROJECT` | vazio | projeto obrigatório para `embed` e backend GCS |
+| `GOOGLE_APPLICATION_CREDENTIALS` | vazio | caminho opcional; prefira ADC de usuário/workload |
+
+O cliente resolve ADC somente quando um batch precisa ser enviado. Uma execução já concluída pode
+retornar `unchanged` sem acessar credenciais ou Vertex AI. A conta precisa da permissão de predição
+do Vertex AI e a API deve estar habilitada no projeto.
+
 ### PostgreSQL/pgvector
 
 | Variável | Padrão no exemplo | Uso |
@@ -527,15 +744,15 @@ arquivo.
 | `POSTGRES_PORT` | `5432` | porta do host |
 | `DATABASE_URL` | URL local | conexão dos próximos marcos |
 
-`DATABASE_URL` ainda não é consumida pelo código. Ela está reservada para os marcos posteriores de
-indexação; a extração atual persiste somente arquivos e manifestos.
+`DATABASE_URL` ainda não é consumida pelo código. O Marco 6 usa FAISS CPU; pgvector permanece
+apenas como infraestrutura experimental e não recebe os embeddings deste pipeline.
 
 ## Troca futura para GCS
 
 A escolha de provider ocorre somente em
 [`storage/factory.py`](scraper/src/fauna_rag_scraper/storage/factory.py). Descoberta, download,
-extração e chunking usam o mesmo contrato de artefatos; portanto, não é necessário reescrever o
-pipeline.
+extração, chunking, embeddings e indexação usam o mesmo contrato de artefatos; portanto, não é necessário
+reescrever o pipeline.
 
 No `.env`:
 
@@ -581,6 +798,8 @@ data/discoveries/documents-discovered.jsonl
 data/manifests/documents-downloaded.jsonl
 data/manifests/documents-extracted.jsonl
 data/manifests/documents-chunked.jsonl
+data/manifests/documents-embedded.jsonl
+data/manifests/knowledge-index.json
 data/local-cache/downloads/*.pdf.part
 data/local-cache/extraction/<document_id>/<sha256>/source.pdf
 data/local-cache/extraction/<document_id>/<sha256>/<extraction_version>/pages.jsonl
@@ -588,6 +807,17 @@ data/local-cache/extraction/<document_id>/<sha256>/<extraction_version>/checkpoi
 data/local-cache/chunking/<document_id>/<sha256>/<extraction_version>/source-pages.jsonl
 data/local-cache/chunking/<document_id>/<sha256>/<extraction_version>/<chunking_version>/chunks.jsonl
 data/local-cache/chunking/<document_id>/<sha256>/<extraction_version>/<chunking_version>/checkpoint.json
+data/local-cache/embeddings/<document_id>/<sha256>/<extraction_version>/<chunking_version>/source-chunks.jsonl
+data/local-cache/embeddings/<document_id>/<sha256>/<extraction_version>/<chunking_version>/<embedding_version>/<model>/embeddings.jsonl
+data/local-cache/embeddings/<document_id>/<sha256>/<extraction_version>/<chunking_version>/<embedding_version>/<model>/checkpoint.json
+data/local-cache/indexing/inputs/<document_id>/<sha256>/<extraction_version>/<chunking_version>/<embedding_version>/<model>/source-chunks.jsonl
+data/local-cache/indexing/inputs/<document_id>/<sha256>/<extraction_version>/<chunking_version>/<embedding_version>/<model>/source-embeddings.jsonl
+data/local-cache/indexing/builds/<corpus_version>/<index_version>/knowledge.index
+data/local-cache/indexing/builds/<corpus_version>/<index_version>/chunks.jsonl
+data/local-cache/indexing/builds/<corpus_version>/<index_version>/vector-map.jsonl
+data/local-cache/retrieval/<corpus_version>/<index_version>/knowledge.index
+data/local-cache/retrieval/<corpus_version>/<index_version>/chunks.jsonl
+data/local-cache/retrieval/<corpus_version>/<index_version>/vector-map.jsonl
 ```
 
 No backend, com prefixos padrão:
@@ -602,15 +832,23 @@ s3://<bucket>/manifests/extractions/<document_id>/latest.json
 s3://<bucket>/processed/chunks/<document_id>/<sha256>/<extraction_version>/<chunking_version>/chunks.jsonl
 s3://<bucket>/manifests/chunking/<document_id>/<sha256>/<extraction_version>/<chunking_version>.json
 s3://<bucket>/manifests/chunking/<document_id>/latest.json
+s3://<bucket>/processed/embeddings/<document_id>/<sha256>/<extraction_version>/<chunking_version>/<embedding_version>/<model>/embeddings.jsonl
+s3://<bucket>/manifests/embeddings/<document_id>/<sha256>/<extraction_version>/<chunking_version>/<embedding_version>/<model>.json
+s3://<bucket>/manifests/embeddings/<document_id>/latest.json
+s3://<bucket>/indexes/knowledge/versions/<corpus_version>/<index_version>/knowledge.index
+s3://<bucket>/indexes/knowledge/versions/<corpus_version>/<index_version>/chunks.jsonl
+s3://<bucket>/indexes/knowledge/versions/<corpus_version>/<index_version>/vector-map.jsonl
+s3://<bucket>/indexes/knowledge/versions/<corpus_version>/<index_version>/manifest.json
+s3://<bucket>/indexes/knowledge/latest.json
 ```
 
 No GCS, a estrutura é igual e o esquema da URI muda para `gs://`.
 
-O PDF, `pages.jsonl`, `chunks.jsonl` e os manifestos identificados por SHA/versão são imutáveis. Os
-ponteiros `latest.json` podem mudar; o de download mantém o CAS existente, enquanto os de extração
-e chunking são gravados somente depois que seus dados e manifestos versionados foram escritos e
-validados. Uma colisão versionada só é aceita quando tamanho e hash, além dos campos determinísticos
-do manifesto, continuam coerentes.
+O PDF, `pages.jsonl`, `chunks.jsonl`, `embeddings.jsonl`, os arquivos do índice e os manifestos
+identificados por SHA/versão/modelo são imutáveis. Os ponteiros `latest.json` podem mudar; o de
+download mantém o CAS existente, enquanto os demais são gravados somente depois que seus dados e
+manifestos versionados foram escritos e validados. Uma colisão versionada só é aceita quando
+tamanho e hash, além dos campos determinísticos do manifesto, continuam coerentes.
 
 ## Testes
 
@@ -629,15 +867,30 @@ test_extraction_io.py        JSONL incremental, linha parcial, checkpoint e reco
 test_extraction_service.py   retomada, falhas isoladas, publicação e idempotência semântica
 test_extraction_cli.py       seleção, `--force`, snapshot e códigos de saída
 test_chunking_chunker.py     limites, overlap, parágrafos, espécies e determinismo
+test_chunking_models.py      invariantes de citação, checkpoint, contadores e configuração
 test_chunking_cache.py       cache de páginas por hash/tamanho e temporários
 test_chunking_io.py          JSONL incremental, linha parcial, checkpoint e reconciliação
 test_chunking_service.py     retomada, páginas ignoradas, publicação e idempotência semântica
 test_chunking_cli.py         seleção, `--force`, snapshot e códigos de saída
-test_minio_integration.py    download, extração e chunking contra container real, opt-in
+test_embedding_client.py     contrato REST, autenticação falsa, respostas e falhas transitórias
+test_embedding_models.py     dimensão, finitude, progresso e cobertura integral dos chunks
+test_embedding_cache.py      cache de chunks por hash/tamanho e temporários
+test_embedding_io.py         JSONL incremental, linha parcial, checkpoint e reconciliação
+test_embedding_service.py    batches, retry, retomada, truncamento, publicação e idempotência
+test_embedding_cli.py        seleção, `--force`, snapshot e códigos de saída
+test_indexing_builder.py     alinhamento, normalização, FAISS exato e reconstrução
+test_indexing_cache.py       cache de chunks/embeddings por hash/tamanho e temporários
+test_indexing_models.py      identidade canônica, ordenação e homogeneidade do corpus
+test_indexing_service.py     publicação, `latest`, convergência e integridade remota
+test_indexing_cli.py         seleção, `--force`, snapshot e códigos de saída
+test_retrieval_loader.py     startup, cache, hashes, alinhamento e reconstrução FAISS
+test_retrieval_service.py    embedding de query, scores, filtros, threshold e retry
+test_api.py                  health, readiness, schemas HTTP e mapeamento de falhas
+test_minio_integration.py    download até retrieval contra container real, opt-in; Vertex falso
 test_cli.py                  códigos de saída, seleção e snapshots
 ```
 
-Para iterar apenas no scraper/storage:
+Para iterar apenas no pipeline e no backend:
 
 ```powershell
 uv run pytest scraper/tests/test_clients.py `
@@ -651,17 +904,32 @@ uv run pytest scraper/tests/test_clients.py `
   scraper/tests/test_extraction_service.py `
   scraper/tests/test_extraction_cli.py `
   scraper/tests/test_chunking_chunker.py `
+  scraper/tests/test_chunking_models.py `
   scraper/tests/test_chunking_cache.py `
   scraper/tests/test_chunking_io.py `
   scraper/tests/test_chunking_service.py `
   scraper/tests/test_chunking_cli.py `
-  scraper/tests/test_cli.py
+  scraper/tests/test_embedding_client.py `
+  scraper/tests/test_embedding_models.py `
+  scraper/tests/test_embedding_cache.py `
+  scraper/tests/test_embedding_io.py `
+  scraper/tests/test_embedding_service.py `
+  scraper/tests/test_embedding_cli.py `
+  scraper/tests/test_indexing_builder.py `
+  scraper/tests/test_indexing_cache.py `
+  scraper/tests/test_indexing_models.py `
+  scraper/tests/test_indexing_service.py `
+  scraper/tests/test_indexing_cli.py `
+  scraper/tests/test_cli.py `
+  backend/tests
 ```
 
-`python -m compileall scraper/src scraper/tests` verifica somente sintaxe; não substitui pytest,
+`python -m compileall backend/src backend/tests scraper/src scraper/tests` verifica somente sintaxe;
+não substitui pytest,
 Ruff ou Pyright. A suíte não abre Scrapling/Patchright reais contra a internet; use o comando
-`discover` da seção de execução como smoke manual da fonte. Instale Chromium antes se quiser
-garantir que um eventual fallback JavaScript possa abrir.
+`discover` da seção de execução como smoke manual da fonte. O Vertex AI também é sempre falso na
+suíte; use `embed` explicitamente para um smoke cobrado. Instale Chromium antes se quiser garantir
+que um eventual fallback JavaScript possa abrir.
 
 ## Códigos de saída
 
@@ -734,6 +1002,20 @@ uv run patchright install chromium
 ```
 
 O navegador não é necessário para páginas que o Scrapling estático consegue extrair.
+
+### `embed` informa erro de ADC, projeto ou Vertex AI
+
+Confirme o projeto, habilite a API Vertex AI e renove ADC:
+
+```powershell
+$env:GOOGLE_CLOUD_PROJECT = "seu-projeto-gcp"
+gcloud auth application-default login
+gcloud services enable aiplatform.googleapis.com --project $env:GOOGLE_CLOUD_PROJECT
+```
+
+HTTP 400/401/403 não é repetido automaticamente. Revise modelo, dimensão, região, API e IAM. HTTP
+408/429 e 5xx são repetidos até `EMBEDDING_MAX_ATTEMPTS`. O pipeline nunca inclui o texto do chunk
+na mensagem de erro ou nos logs.
 
 ### Conflito de integridade
 

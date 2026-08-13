@@ -9,7 +9,9 @@ from typing import Any
 import google_crc32c
 import pymupdf
 
+from fauna_rag_scraper.chunking.models import ChunkingManifest, TextChunk
 from fauna_rag_scraper.downloading.models import DownloadManifest
+from fauna_rag_scraper.embeddings.models import EmbeddedChunk, EmbeddingManifest
 from fauna_rag_scraper.extraction.models import ExtractedPage, ExtractionManifest
 from fauna_rag_scraper.storage.base import (
     StoredArtifact,
@@ -77,6 +79,147 @@ def download_manifest(payload: bytes, **updates: Any) -> DownloadManifest:
 
 def extracted_pages_payload(pages: list[ExtractedPage]) -> bytes:
     return ("".join(f"{page.model_dump_json()}\n" for page in pages)).encode("utf-8")
+
+
+def text_chunks_payload(chunks: list[TextChunk]) -> bytes:
+    return ("".join(f"{chunk.model_dump_json()}\n" for chunk in chunks)).encode("utf-8")
+
+
+def embedded_chunks_payload(chunks: list[EmbeddedChunk]) -> bytes:
+    return ("".join(f"{chunk.model_dump_json()}\n" for chunk in chunks)).encode("utf-8")
+
+
+def text_chunk(
+    document_sha256: str,
+    index: int,
+    text: str,
+    *,
+    document_id: str = DOCUMENT_ID,
+) -> TextChunk:
+    return TextChunk(
+        chunk_id=f"{document_id}-{document_sha256[:12]}-p{index + 1:04d}-c000",
+        chunk_index=index,
+        page_chunk_index=0,
+        document_id=document_id,
+        document_sha256=document_sha256,
+        title="Documento de teste",
+        pdf_page_index_start=index,
+        pdf_page_index_end=index,
+        page_start=index + 1,
+        page_end=index + 1,
+        text=text,
+        text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        character_count=len(text),
+        estimated_token_count=len(text.split()),
+        source_url="https://www.gov.br/icmbio/documento.pdf",
+        extraction_version="v1",
+        chunking_version="v1",
+    )
+
+
+def embedded_chunk(
+    chunk: TextChunk,
+    vector: tuple[float, ...],
+    *,
+    model: str = "text-multilingual-embedding-002",
+) -> EmbeddedChunk:
+    return EmbeddedChunk(
+        chunk_id=chunk.chunk_id,
+        chunk_index=chunk.chunk_index,
+        document_id=chunk.document_id,
+        document_sha256=chunk.document_sha256,
+        text_sha256=chunk.text_sha256,
+        embedding=vector,
+        embedding_dimensions=len(vector),
+        embedding_model=model,
+        token_count=chunk.estimated_token_count,
+        extraction_version=chunk.extraction_version,
+        chunking_version=chunk.chunking_version,
+    )
+
+
+def embedding_manifest(
+    chunking: ChunkingManifest,
+    embeddings: list[EmbeddedChunk],
+    *,
+    embeddings_key: str | None = None,
+) -> EmbeddingManifest:
+    payload = embedded_chunks_payload(embeddings)
+    key = embeddings_key or (
+        f"processed/embeddings/{chunking.document_id}/{chunking.document_sha256}/"
+        f"{chunking.extraction_version}/{chunking.chunking_version}/v1/"
+        f"{embeddings[0].embedding_model}/embeddings.jsonl"
+    )
+    instant = datetime(2026, 8, 1, 15, tzinfo=UTC)
+    return EmbeddingManifest(
+        source_id=chunking.source_id,
+        document_id=chunking.document_id,
+        document_sha256=chunking.document_sha256,
+        title=chunking.title,
+        source_url=chunking.source_url,
+        extraction_version=chunking.extraction_version,
+        chunking_version=chunking.chunking_version,
+        chunking_status=chunking.status,
+        chunks_storage_provider=chunking.chunks_storage_provider,
+        chunks_storage_uri=chunking.chunks_storage_uri,
+        chunks_sha256=chunking.chunks_sha256,
+        chunks_content_length=chunking.chunks_content_length,
+        chunk_count=chunking.chunk_count,
+        embedding_model=embeddings[0].embedding_model,
+        embedding_dimensions=embeddings[0].embedding_dimensions,
+        batch_size=min(5, len(embeddings)),
+        embedded_chunks=len(embeddings),
+        request_count=1,
+        input_token_count=sum(item.token_count for item in embeddings),
+        input_character_count=1,
+        embeddings_storage_provider="s3",
+        embeddings_storage_uri=f"s3://test-bucket/{key}",
+        embeddings_sha256=hashlib.sha256(payload).hexdigest(),
+        embeddings_content_length=len(payload),
+        started_at=instant,
+        completed_at=instant,
+    )
+
+
+def chunking_manifest(
+    extraction: ExtractionManifest,
+    chunks: list[TextChunk],
+    *,
+    chunks_key: str | None = None,
+) -> ChunkingManifest:
+    payload = text_chunks_payload(chunks)
+    key = chunks_key or (
+        f"processed/chunks/{extraction.document_id}/{extraction.document_sha256}/v1/v1/chunks.jsonl"
+    )
+    instant = datetime(2026, 8, 1, 14, tzinfo=UTC)
+    return ChunkingManifest(
+        source_id=extraction.source_id,
+        document_id=extraction.document_id,
+        document_sha256=extraction.document_sha256,
+        title=extraction.title,
+        source_url=extraction.pdf_url,
+        extraction_version=extraction.extraction_version,
+        extraction_status=extraction.status,
+        pages_storage_provider=extraction.pages_storage_provider,
+        pages_storage_uri=extraction.pages_storage_uri,
+        pages_sha256=extraction.pages_sha256,
+        pages_content_length=extraction.pages_content_length,
+        chunking_version="v1",
+        target_tokens=800,
+        max_tokens=900,
+        overlap_tokens=120,
+        status="completed",
+        total_pages=extraction.total_pages,
+        chunked_pages=extraction.total_pages,
+        skipped_pages=0,
+        chunk_count=len(chunks),
+        chunks_storage_provider="s3",
+        chunks_storage_uri=f"s3://test-bucket/{key}",
+        chunks_sha256=hashlib.sha256(payload).hexdigest(),
+        chunks_content_length=len(payload),
+        started_at=instant,
+        completed_at=instant,
+    )
 
 
 def extraction_manifest(
@@ -234,3 +377,45 @@ class MemoryArtifactStorage:
             version_token=self.manifest.storage_version_token,
             etag=self.manifest.storage_etag,
         )
+
+
+def indexing_input(
+    *,
+    document_id: str = DOCUMENT_ID,
+    texts: tuple[str, ...] = ("Panthera onca",),
+    vectors: tuple[tuple[float, ...], ...] = ((1.0, 0.0, 0.0),),
+) -> tuple[
+    DownloadManifest, ChunkingManifest, EmbeddingManifest, list[TextChunk], list[EmbeddedChunk]
+]:
+    if len(texts) != len(vectors):
+        raise ValueError("texts e vectors devem ter o mesmo tamanho")
+    payload = f"%PDF-{document_id}".encode()
+    sha256 = hashlib.sha256(payload).hexdigest()
+    download = download_manifest(
+        payload,
+        document_id=document_id,
+        storage_uri=f"s3://test-bucket/raw/pdfs/{document_id}/{sha256}.pdf",
+    )
+    pages = [
+        ExtractedPage(
+            document_id=document_id,
+            document_sha256=download.sha256,
+            pdf_page_index=index,
+            page_number=index + 1,
+            text=text,
+            character_count=len(text),
+            extraction_status="ok",
+        )
+        for index, text in enumerate(texts)
+    ]
+    extraction = extraction_manifest(download, pages)
+    chunks = [
+        text_chunk(download.sha256, index, text, document_id=document_id)
+        for index, text in enumerate(texts)
+    ]
+    chunking = chunking_manifest(extraction, chunks)
+    embedded = [
+        embedded_chunk(chunk, vector) for chunk, vector in zip(chunks, vectors, strict=True)
+    ]
+    embedding = embedding_manifest(chunking, embedded)
+    return download, chunking, embedding, chunks, embedded

@@ -18,15 +18,27 @@ from botocore.client import Config
 from botocore.exceptions import ClientError
 from pydantic import SecretStr
 
+from fauna_rag_api.retrieval.loader import KnowledgeIndexLoader
+from fauna_rag_api.retrieval.service import RetrievalService
+from fauna_rag_api.schemas import RetrievalRequest
 from fauna_rag_scraper.chunking.models import ChunkingManifest
 from fauna_rag_scraper.chunking.service import ChunkingService
 from fauna_rag_scraper.config import ScraperSettings
 from fauna_rag_scraper.downloading.client import PdfDownloader
 from fauna_rag_scraper.downloading.models import DownloadManifest
 from fauna_rag_scraper.downloading.service import DownloadService
+from fauna_rag_scraper.embeddings.client import (
+    EmbeddingBatch,
+    EmbeddingTaskType,
+    EmbeddingVector,
+)
+from fauna_rag_scraper.embeddings.models import EmbeddingManifest
+from fauna_rag_scraper.embeddings.service import EmbeddingService
 from fauna_rag_scraper.extraction.models import ExtractionManifest
 from fauna_rag_scraper.extraction.service import ExtractionService
 from fauna_rag_scraper.identity import document_id_for
+from fauna_rag_scraper.indexing.models import KnowledgeIndexManifest, define_corpus
+from fauna_rag_scraper.indexing.service import KnowledgeIndexService
 from fauna_rag_scraper.models import DiscoveredDocument, SourceConfig
 from fauna_rag_scraper.storage.factory import create_artifact_storage
 from fauna_rag_scraper.storage.s3 import S3ArtifactStorage, S3IntegrityError
@@ -35,6 +47,44 @@ pytestmark = pytest.mark.skipif(
     os.getenv("RUN_MINIO_INTEGRATION") != "1",
     reason="defina RUN_MINIO_INTEGRATION=1 para testar o MinIO real",
 )
+
+
+class DeterministicEmbeddingClient:
+    model = "text-multilingual-embedding-002"
+    dimensions = 3
+    max_batch_size = 5
+
+    async def embed(self, texts: tuple[str, ...], *, title: str) -> EmbeddingBatch:
+        assert title
+        vectors = tuple(
+            EmbeddingVector(
+                values=(index + 0.1, index + 0.2, index + 0.3),
+                token_count=len(text.split()),
+                truncated=False,
+            )
+            for index, text in enumerate(texts)
+        )
+        return EmbeddingBatch(vectors, sum(len(text) for text in texts))
+
+
+class DeterministicQueryClient:
+    model = "text-multilingual-embedding-002"
+    dimensions = 3
+
+    async def embed(
+        self,
+        texts: tuple[str, ...],
+        *,
+        title: str | None = None,
+        task_type: EmbeddingTaskType = "RETRIEVAL_DOCUMENT",
+    ) -> EmbeddingBatch:
+        assert len(texts) == 1
+        assert title is None
+        assert task_type == "RETRIEVAL_QUERY"
+        return EmbeddingBatch(
+            vectors=(EmbeddingVector((0.1, 0.2, 0.3), 3, False),),
+            input_character_count=len(texts[0]),
+        )
 
 
 def test_minio_storage_contract_and_conditional_put_regression(
@@ -327,7 +377,7 @@ def test_download_pipeline_is_idempotent_with_real_minio(
         _delete_all_versions(client, bucket=bucket, prefix=root_prefix)
 
 
-def test_extraction_and_chunking_pipeline_is_idempotent_with_real_minio(
+def test_extraction_through_index_pipeline_is_idempotent_with_real_minio(
     tmp_path: Path,
 ) -> None:
     settings = ScraperSettings()
@@ -350,8 +400,16 @@ def test_extraction_and_chunking_pipeline_is_idempotent_with_real_minio(
             "storage_processed_prefix": f"{root_prefix}/processed",
             "storage_extraction_manifest_prefix": f"{root_prefix}/extractions",
             "storage_chunking_manifest_prefix": f"{root_prefix}/chunking",
+            "storage_embedding_manifest_prefix": f"{root_prefix}/embeddings",
+            "storage_knowledge_index_prefix": f"{root_prefix}/indexes/knowledge",
             "extraction_cache_directory": tmp_path / "extraction-cache",
             "chunking_cache_directory": tmp_path / "chunking-cache",
+            "embedding_cache_directory": tmp_path / "embedding-cache",
+            "indexing_cache_directory": tmp_path / "indexing-cache",
+            "index_build_batch_size": 2,
+            "embedding_model": "text-multilingual-embedding-002",
+            "embedding_dimensions": 3,
+            "embedding_batch_size": 5,
             "s3_endpoint_url": endpoint,
             "s3_access_key_id": access_key,
             "s3_secret_access_key": SecretStr(secret_key),
@@ -472,11 +530,114 @@ def test_extraction_and_chunking_pipeline_is_idempotent_with_real_minio(
         assert ChunkingManifest.model_validate_json(chunk_version) == first_chunking.manifests[0]
         assert ChunkingManifest.model_validate_json(chunk_latest) == first_chunking.manifests[0]
 
+        embedding_service = EmbeddingService(
+            settings=integration_settings,
+            storage=storage,
+            logger=logging.getLogger("minio-embedding-integration"),
+            client=DeterministicEmbeddingClient(),
+        )
+        first_embedding = _run(embedding_service.run([first_chunking.manifests[0]]))
+        second_embedding = _run(embedding_service.run([first_chunking.manifests[0]]))
+        forced_embedding = _run(embedding_service.run([first_chunking.manifests[0]], force=True))
+
+        assert first_embedding.embedded_count == 1
+        assert first_embedding.embedded_chunks == 1
+        assert first_embedding.request_count == 1
+        assert second_embedding.unchanged_count == 1
+        assert forced_embedding.embedded_count == 1
+        assert forced_embedding.manifests[0] == first_embedding.manifests[0]
+
+        model = "text-multilingual-embedding-002"
+        embeddings_key = (
+            f"{root_prefix}/processed/embeddings/{document_id}/{sha256}/"
+            f"v1/v1/v1/{model}/embeddings.jsonl"
+        )
+        embedding_version_key = (
+            f"{root_prefix}/embeddings/{document_id}/{sha256}/v1/v1/v1/{model}.json"
+        )
+        embedding_latest_key = f"{root_prefix}/embeddings/{document_id}/latest.json"
+        embeddings = _run(storage.read_artifact(embeddings_key, max_size_bytes=1024 * 1024))
+        embedding_version = _run(
+            storage.read_artifact(embedding_version_key, max_size_bytes=1024 * 1024)
+        )
+        embedding_latest = _run(
+            storage.read_artifact(embedding_latest_key, max_size_bytes=1024 * 1024)
+        )
+        assert embeddings is not None and len(embeddings.splitlines()) == 1
+        assert embedding_version is not None and embedding_latest is not None
+        assert (
+            EmbeddingManifest.model_validate_json(embedding_version) == first_embedding.manifests[0]
+        )
+        assert (
+            EmbeddingManifest.model_validate_json(embedding_latest) == first_embedding.manifests[0]
+        )
+
+        indexing_service = KnowledgeIndexService(
+            settings=integration_settings,
+            storage=storage,
+            logger=logging.getLogger("minio-indexing-integration"),
+        )
+        first_index = _run(indexing_service.run([first_embedding.manifests[0]]))
+        second_index = _run(indexing_service.run([first_embedding.manifests[0]]))
+        forced_index = _run(indexing_service.run([first_embedding.manifests[0]], force=True))
+
+        assert first_index.built and first_index.manifest is not None
+        assert first_index.manifest.chunk_count == 1
+        assert second_index.unchanged
+        assert forced_index.built
+        assert forced_index.manifest == first_index.manifest
+
+        _ordered, _documents, _corpus_sha256, corpus_version = define_corpus(
+            [first_embedding.manifests[0]]
+        )
+        index_prefix = f"{root_prefix}/indexes/knowledge/versions/{corpus_version}/knowledge-v1"
+        knowledge_key = f"{index_prefix}/knowledge.index"
+        index_chunks_key = f"{index_prefix}/chunks.jsonl"
+        vector_map_key = f"{index_prefix}/vector-map.jsonl"
+        index_manifest_key = f"{index_prefix}/manifest.json"
+        index_latest_key = f"{root_prefix}/indexes/knowledge/latest.json"
+        index_manifest = _run(
+            storage.read_artifact(index_manifest_key, max_size_bytes=4 * 1024 * 1024)
+        )
+        index_latest = _run(storage.read_artifact(index_latest_key, max_size_bytes=4 * 1024 * 1024))
+        assert index_manifest is not None and index_latest is not None
+        assert KnowledgeIndexManifest.model_validate_json(index_manifest) == first_index.manifest
+        assert KnowledgeIndexManifest.model_validate_json(index_latest) == first_index.manifest
+
+        retrieval_loader = KnowledgeIndexLoader(
+            storage=storage,
+            cache_directory=tmp_path / "retrieval-cache",
+            storage_prefix=integration_settings.storage_knowledge_index_prefix,
+            logger=logging.getLogger("minio-retrieval-integration"),
+        )
+        retrieval_runtime = _run(retrieval_loader.load())
+        retrieval = RetrievalService(
+            runtime=retrieval_runtime,
+            embedding_client=DeterministicQueryClient(),
+            default_top_k=5,
+            min_score=0,
+            max_attempts=1,
+            retry_base_seconds=0,
+            logger=logging.getLogger("minio-retrieval-integration"),
+        )
+        retrieval_result = _run(
+            retrieval.search(RetrievalRequest(question="Qual é o conteúdo do documento?"))
+        )
+        assert len(retrieval_result.hits) == 1
+        assert retrieval_result.hits[0].score == pytest.approx(1.0)
+        assert retrieval_result.hits[0].chunk.document_id == document_id
+
         versions = client.list_object_versions(Bucket=bucket, Prefix=root_prefix)["Versions"]
         assert sum(item["Key"] == pages_key for item in versions) == 1
         assert sum(item["Key"] == version_key for item in versions) == 1
         assert sum(item["Key"] == chunks_key for item in versions) == 1
         assert sum(item["Key"] == chunk_version_key for item in versions) == 1
+        assert sum(item["Key"] == embeddings_key for item in versions) == 1
+        assert sum(item["Key"] == embedding_version_key for item in versions) == 1
+        assert sum(item["Key"] == knowledge_key for item in versions) == 1
+        assert sum(item["Key"] == index_chunks_key for item in versions) == 1
+        assert sum(item["Key"] == vector_map_key for item in versions) == 1
+        assert sum(item["Key"] == index_manifest_key for item in versions) == 1
     finally:
         _delete_all_versions(client, bucket=bucket, prefix=root_prefix)
 

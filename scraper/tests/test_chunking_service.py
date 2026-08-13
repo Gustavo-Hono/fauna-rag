@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+import fauna_rag_scraper.chunking.service as chunking_service_module
 from fauna_rag_scraper.chunking.chunker import ChunkDraft, ChunkingConfig
 from fauna_rag_scraper.chunking.service import ChunkingService
 from fauna_rag_scraper.config import ScraperSettings
@@ -97,6 +99,18 @@ class RecordingChunker:
         return (ChunkDraft(text, 2, (), (), None),)
 
 
+class EmptyChunker(RecordingChunker):
+    def split(self, text: str) -> tuple[ChunkDraft, ...]:
+        self.calls.append(text)
+        return ()
+
+
+class OversizedChunker(RecordingChunker):
+    def split(self, text: str) -> tuple[ChunkDraft, ...]:
+        self.calls.append(text)
+        return (ChunkDraft(text, self.config.max_tokens + 1, (), (), None),)
+
+
 def test_chunks_publishes_in_order_skips_empty_pages_and_is_unchanged(
     tmp_path: Path,
 ) -> None:
@@ -164,6 +178,51 @@ def test_resume_does_not_rechunk_confirmed_pages(tmp_path: Path) -> None:
     assert cancelling.calls == ["página 0", "página 1"]
     assert resumed_chunker.calls == ["página 1", "página 2"]
     assert result.chunk_count == 3
+
+
+def test_resume_discards_chunks_written_before_unconfirmed_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extraction, storage = _seed(tmp_path, ["página 0", "página 1"])
+    settings = _settings(tmp_path)
+    original_write = chunking_service_module.write_checkpoint
+    calls = 0
+
+    def interrupt_after_append(path: Path, checkpoint: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise asyncio.CancelledError
+        original_write(path, checkpoint)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(chunking_service_module, "write_checkpoint", interrupt_after_append)
+    first_chunker = RecordingChunker()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            ChunkingService(
+                settings=settings,
+                storage=storage,
+                logger=configure_logging("CRITICAL"),
+                chunker=first_chunker,
+            ).run([extraction])
+        )
+
+    monkeypatch.setattr(chunking_service_module, "write_checkpoint", original_write)
+    resumed_chunker = RecordingChunker()
+    result = asyncio.run(
+        ChunkingService(
+            settings=settings,
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=resumed_chunker,
+        ).run([extraction])
+    )
+
+    assert first_chunker.calls == ["página 0"]
+    assert resumed_chunker.calls == ["página 0", "página 1"]
+    assert result.resumed_pages == 0
+    assert result.chunk_count == 2
 
 
 def test_force_reuses_remote_manifest_despite_new_timestamps(tmp_path: Path) -> None:
@@ -281,3 +340,160 @@ def test_document_without_any_text_fails_without_publishing(tmp_path: Path) -> N
     assert result.failed_count == 1
     assert result.manifests == ()
     assert storage.uploads == []
+
+
+@pytest.mark.parametrize("chunker", [EmptyChunker(), OversizedChunker()])
+def test_rejects_text_page_that_produces_no_valid_chunk(
+    tmp_path: Path,
+    chunker: RecordingChunker,
+) -> None:
+    extraction, storage = _seed(tmp_path, ["texto útil"])
+
+    result = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=chunker,
+        ).run([extraction])
+    )
+
+    assert result.failed_count == 1
+    assert result.manifests == ()
+    assert storage.uploads == []
+
+
+@pytest.mark.parametrize("mode", ["gap", "missing", "extra"])
+def test_rejects_pages_jsonl_with_structural_count_errors(tmp_path: Path, mode: str) -> None:
+    extraction, storage = _seed(tmp_path, ["página 0", "página 1"])
+    pages = [
+        _page(extraction.document_sha256, 0, "página 0"),
+        _page(extraction.document_sha256, 1, "página 1"),
+    ]
+    if mode == "gap":
+        pages[0] = _page(extraction.document_sha256, 1, "página fora da posição")
+        pages = pages[:1]
+    elif mode == "missing":
+        pages = pages[:1]
+    else:
+        extraction = extraction.model_copy(
+            update={
+                "total_pages": 1,
+                "successful_pages": 1,
+            }
+        )
+    payload = extracted_pages_payload(pages)
+    extraction = extraction.model_copy(
+        update={
+            "pages_sha256": hashlib.sha256(payload).hexdigest(),
+            "pages_content_length": len(payload),
+        }
+    )
+    storage.seed_artifact(_pages_key(extraction.document_sha256), payload)
+
+    result = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+        ).run([extraction])
+    )
+
+    assert result.failed_count == 1
+    assert storage.uploads == []
+
+
+def test_unchanged_run_repairs_missing_latest_without_rechunking(tmp_path: Path) -> None:
+    extraction, storage = _seed(tmp_path, ["texto"])
+    first_chunker = RecordingChunker()
+    first = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=first_chunker,
+        ).run([extraction])
+    )
+    latest_key = _keys(extraction.document_sha256)[2]
+    del storage.objects[latest_key]
+    del storage.content_types[latest_key]
+    del storage.sha256s[latest_key]
+    second_chunker = RecordingChunker()
+
+    second = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=second_chunker,
+        ).run([extraction])
+    )
+
+    assert first.chunked_count == 1
+    assert second.unchanged_count == 1
+    assert second_chunker.calls == []
+    assert storage.uploads[-1] == (latest_key, True)
+
+
+def test_unchanged_run_rejects_corrupt_remote_chunks_without_rechunking(tmp_path: Path) -> None:
+    extraction, storage = _seed(tmp_path, ["texto"])
+    first = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=RecordingChunker(),
+        ).run([extraction])
+    )
+    assert first.chunked_count == 1
+    chunks_key = _keys(extraction.document_sha256)[0]
+    storage.sha256s[chunks_key] = "f" * 64
+    chunker = RecordingChunker()
+
+    second = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=chunker,
+        ).run([extraction])
+    )
+
+    assert second.failed_count == 1
+    assert chunker.calls == []
+
+
+def test_preserves_printed_page_label_and_global_chunk_order(tmp_path: Path) -> None:
+    extraction, storage = _seed(tmp_path, ["primeira", "segunda"])
+    pages = [
+        _page(extraction.document_sha256, 0, "primeira").model_copy(
+            update={"printed_page_label": "i"}
+        ),
+        _page(extraction.document_sha256, 1, "segunda").model_copy(
+            update={"printed_page_label": "298"}
+        ),
+    ]
+    payload = extracted_pages_payload(pages)
+    extraction = extraction.model_copy(
+        update={
+            "pages_sha256": hashlib.sha256(payload).hexdigest(),
+            "pages_content_length": len(payload),
+        }
+    )
+    storage.seed_artifact(_pages_key(extraction.document_sha256), payload)
+
+    result = asyncio.run(
+        ChunkingService(
+            settings=_settings(tmp_path),
+            storage=storage,
+            logger=configure_logging("CRITICAL"),
+            chunker=RecordingChunker(),
+        ).run([extraction])
+    )
+    chunks_key = _keys(extraction.document_sha256)[0]
+    chunks = [json.loads(line) for line in storage.objects[chunks_key].splitlines()]
+
+    assert result.failed_count == 0
+    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1]
+    assert [chunk["printed_page_label"] for chunk in chunks] == ["i", "298"]
+    assert [chunk["page_start"] for chunk in chunks] == [1, 2]

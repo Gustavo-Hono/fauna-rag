@@ -26,6 +26,7 @@ _SCIENTIFIC_NAME_FALSE_GENERA = {
     "Lista",
     "Livro",
     "Nome",
+    "Nomes",
     "Página",
     "Para",
     "Segundo",

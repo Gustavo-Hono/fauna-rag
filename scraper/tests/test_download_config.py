@@ -18,6 +18,8 @@ def test_reads_common_and_s3_settings_from_environment(
     temporary_directory = tmp_path / "downloads"
     extraction_directory = tmp_path / "extraction"
     chunking_directory = tmp_path / "chunking"
+    embedding_directory = tmp_path / "embeddings"
+    indexing_directory = tmp_path / "indexing"
     monkeypatch.setenv("ARTIFACT_STORAGE_BACKEND", "S3")
     monkeypatch.setenv("STORAGE_BUCKET", "bucket-test")
     monkeypatch.setenv("STORAGE_RAW_PREFIX", "/custom/raw/")
@@ -32,6 +34,8 @@ def test_reads_common_and_s3_settings_from_environment(
         "/custom/extractions/",
     )
     monkeypatch.setenv("STORAGE_CHUNKING_MANIFEST_PREFIX", "/custom/chunking/")
+    monkeypatch.setenv("STORAGE_EMBEDDING_MANIFEST_PREFIX", "/custom/embeddings/")
+    monkeypatch.setenv("STORAGE_KNOWLEDGE_INDEX_PREFIX", "/custom/indexes/")
     monkeypatch.setenv("S3_ENDPOINT_URL", "http://minio:9000")
     monkeypatch.setenv("S3_REGION", "sa-east-1")
     monkeypatch.setenv("S3_ACCESS_KEY_ID", "minio-user")
@@ -46,6 +50,17 @@ def test_reads_common_and_s3_settings_from_environment(
     monkeypatch.setenv("CHUNK_TARGET_TOKENS", "700")
     monkeypatch.setenv("CHUNK_MAX_TOKENS", "850")
     monkeypatch.setenv("CHUNK_OVERLAP_TOKENS", "100")
+    monkeypatch.setenv("EMBEDDING_CACHE_DIRECTORY", str(embedding_directory))
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "fauna-rag-test")
+    monkeypatch.setenv("VERTEX_AI_LOCATION", "southamerica-east1")
+    monkeypatch.setenv("EMBEDDING_MODEL", "text-multilingual-embedding-002")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "512")
+    monkeypatch.setenv("EMBEDDING_BATCH_SIZE", "4")
+    monkeypatch.setenv("EMBEDDING_REQUEST_TIMEOUT_SECONDS", "45")
+    monkeypatch.setenv("EMBEDDING_MAX_ATTEMPTS", "4")
+    monkeypatch.setenv("EMBEDDING_RETRY_BASE_SECONDS", "0.5")
+    monkeypatch.setenv("INDEXING_CACHE_DIRECTORY", str(indexing_directory))
+    monkeypatch.setenv("INDEX_BUILD_BATCH_SIZE", "128")
 
     settings = _settings_without_dotenv()
 
@@ -56,6 +71,8 @@ def test_reads_common_and_s3_settings_from_environment(
     assert settings.storage_processed_prefix == "custom/processed"
     assert settings.storage_extraction_manifest_prefix == "custom/extractions"
     assert settings.storage_chunking_manifest_prefix == "custom/chunking"
+    assert settings.storage_embedding_manifest_prefix == "custom/embeddings"
+    assert settings.storage_knowledge_index_prefix == "custom/indexes"
     assert settings.storage_timeout_seconds == 45
     assert settings.s3_endpoint_url == "http://minio:9000"
     assert settings.s3_region_name == "sa-east-1"
@@ -72,6 +89,17 @@ def test_reads_common_and_s3_settings_from_environment(
     assert settings.chunk_target_tokens == 700
     assert settings.chunk_max_tokens == 850
     assert settings.chunk_overlap_tokens == 100
+    assert settings.embedding_cache_directory == embedding_directory
+    assert settings.require_google_cloud_project() == "fauna-rag-test"
+    assert settings.vertex_ai_location == "southamerica-east1"
+    assert settings.embedding_model == "text-multilingual-embedding-002"
+    assert settings.embedding_dimensions == 512
+    assert settings.embedding_batch_size == 4
+    assert settings.embedding_request_timeout_seconds == 45
+    assert settings.embedding_max_attempts == 4
+    assert settings.embedding_retry_base_seconds == 0.5
+    assert settings.indexing_cache_directory == indexing_directory
+    assert settings.index_build_batch_size == 128
 
 
 def test_reads_legacy_gcs_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -83,6 +111,7 @@ def test_reads_legacy_gcs_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
         "/legacy/manifests/",
     )
     monkeypatch.setenv("GCS_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("GCS_KNOWLEDGE_INDEX_PREFIX", "/legacy/indexes/")
 
     settings = _settings_without_dotenv()
 
@@ -91,6 +120,7 @@ def test_reads_legacy_gcs_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.gcs_raw_prefix == "legacy/raw"
     assert settings.gcs_download_manifest_prefix == "legacy/manifests"
     assert settings.gcs_timeout_seconds == 60
+    assert settings.storage_knowledge_index_prefix == "legacy/indexes"
 
 
 def test_reads_minio_credentials_as_s3_aliases(
@@ -116,6 +146,16 @@ def test_download_requires_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
         match="STORAGE_BUCKET",
     ):
         settings.require_storage_bucket()
+
+
+def test_embedding_requires_google_cloud_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    settings = _settings_without_dotenv()
+
+    with pytest.raises(ConfigurationError, match="GOOGLE_CLOUD_PROJECT"):
+        settings.require_google_cloud_project()
 
 
 @pytest.mark.parametrize(

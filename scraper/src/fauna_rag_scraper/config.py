@@ -86,6 +86,17 @@ class ScraperSettings(BaseSettings):
         default="manifests/chunking",
         validation_alias="STORAGE_CHUNKING_MANIFEST_PREFIX",
     )
+    storage_embedding_manifest_prefix: str = Field(
+        default="manifests/embeddings",
+        validation_alias="STORAGE_EMBEDDING_MANIFEST_PREFIX",
+    )
+    storage_knowledge_index_prefix: str = Field(
+        default="indexes/knowledge",
+        validation_alias=AliasChoices(
+            "STORAGE_KNOWLEDGE_INDEX_PREFIX",
+            "GCS_KNOWLEDGE_INDEX_PREFIX",
+        ),
+    )
     storage_timeout_seconds: float = Field(
         default=120.0,
         gt=0,
@@ -122,6 +133,9 @@ class ScraperSettings(BaseSettings):
 
     google_cloud_project: str | None = Field(
         default=None,
+        min_length=6,
+        max_length=63,
+        pattern=r"^[a-z][a-z0-9-]*[a-z0-9]$",
         validation_alias="GOOGLE_CLOUD_PROJECT",
     )
 
@@ -166,6 +180,62 @@ class ScraperSettings(BaseSettings):
         le=1024,
         validation_alias="CHUNK_OVERLAP_TOKENS",
     )
+    embedding_cache_directory: Path = Field(
+        default=Path("data/local-cache/embeddings"),
+        validation_alias="EMBEDDING_CACHE_DIRECTORY",
+    )
+    vertex_ai_location: str = Field(
+        default="us-central1",
+        pattern=r"^[a-z][a-z0-9-]{0,62}$",
+        validation_alias="VERTEX_AI_LOCATION",
+    )
+    embedding_model: str = Field(
+        default="text-multilingual-embedding-002",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._@-]*$",
+        validation_alias="EMBEDDING_MODEL",
+    )
+    embedding_dimensions: int = Field(
+        default=768,
+        ge=1,
+        le=3072,
+        validation_alias="EMBEDDING_DIMENSIONS",
+    )
+    embedding_batch_size: int = Field(
+        default=5,
+        ge=1,
+        le=5,
+        validation_alias="EMBEDDING_BATCH_SIZE",
+    )
+    embedding_request_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        le=300,
+        validation_alias="EMBEDDING_REQUEST_TIMEOUT_SECONDS",
+    )
+    embedding_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        validation_alias="EMBEDDING_MAX_ATTEMPTS",
+    )
+    embedding_retry_base_seconds: float = Field(
+        default=1.0,
+        ge=0,
+        le=60,
+        validation_alias="EMBEDDING_RETRY_BASE_SECONDS",
+    )
+    indexing_cache_directory: Path = Field(
+        default=Path("data/local-cache/indexing"),
+        validation_alias="INDEXING_CACHE_DIRECTORY",
+    )
+    index_build_batch_size: int = Field(
+        default=256,
+        ge=1,
+        le=8192,
+        validation_alias="INDEX_BUILD_BATCH_SIZE",
+    )
 
     @field_validator("log_level")
     @classmethod
@@ -186,6 +256,8 @@ class ScraperSettings(BaseSettings):
         "storage_processed_prefix",
         "storage_extraction_manifest_prefix",
         "storage_chunking_manifest_prefix",
+        "storage_embedding_manifest_prefix",
+        "storage_knowledge_index_prefix",
     )
     @classmethod
     def normalize_storage_prefix(cls, value: str) -> str:
@@ -226,6 +298,14 @@ class ScraperSettings(BaseSettings):
                 "STORAGE_BUCKET (antes GCS_BUCKET) é obrigatório para o comando download"
             )
         return self.storage_bucket
+
+    def require_google_cloud_project(self) -> str:
+        if self.google_cloud_project is None:
+            raise ConfigurationError("GOOGLE_CLOUD_PROJECT é obrigatório para o comando embed")
+        project = self.google_cloud_project.strip()
+        if not project:
+            raise ConfigurationError("GOOGLE_CLOUD_PROJECT é obrigatório para o comando embed")
+        return project
 
     @property
     def gcs_bucket(self) -> str | None:

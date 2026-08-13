@@ -102,3 +102,43 @@ def test_invalid_local_cache_is_replaced_and_partial_download_is_removed(
     interrupted_destination = interrupted_cache.pages_path(manifest)
     assert not interrupted_destination.exists()
     assert list(interrupted_destination.parent.glob("*.part.*")) == []
+
+
+@pytest.mark.parametrize("field", ["provider", "uri", "size", "sha256"])
+def test_rejects_remote_pages_metadata_divergence(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    download = download_manifest(b"%PDF-test")
+    pages = [_page(download.sha256)]
+    payload = extracted_pages_payload(pages)
+    manifest = extraction_manifest(download, pages)
+    key = f"processed/pages/{DOCUMENT_ID}/{download.sha256}/v1/pages.jsonl"
+    storage = MemoryArtifactStorage(download, b"%PDF-test")
+    storage.seed_artifact(key, payload)
+    original = storage.download_artifact
+
+    async def divergent(key: str, destination: Path) -> StoredArtifact:
+        stored = await original(key, destination)
+        return StoredArtifact(
+            provider="gcs" if field == "provider" else stored.provider,
+            key=stored.key,
+            uri="s3://test-bucket/unexpected" if field == "uri" else stored.uri,
+            size=stored.size + 1 if field == "size" else stored.size,
+            sha256="f" * 64 if field == "sha256" else stored.sha256,
+            version_token=stored.version_token,
+            etag=stored.etag,
+            content_type=stored.content_type,
+        )
+
+    storage.download_artifact = divergent  # type: ignore[method-assign]
+    cache = ChunkingInputCache(
+        root=tmp_path / "cache",
+        storage=storage,
+        logger=configure_logging("CRITICAL"),
+    )
+
+    with pytest.raises(PagesCacheError, match="remoto diverge"):
+        asyncio.run(cache.materialize(manifest, key=key))
+    assert not cache.pages_path(manifest).exists()
+    assert list(cache.pages_path(manifest).parent.glob("*.part.*")) == []

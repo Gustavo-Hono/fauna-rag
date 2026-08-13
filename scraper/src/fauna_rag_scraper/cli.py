@@ -24,9 +24,14 @@ from fauna_rag_scraper.downloading.io import (
 )
 from fauna_rag_scraper.downloading.models import DownloadManifest
 from fauna_rag_scraper.downloading.service import DownloadService
+from fauna_rag_scraper.embeddings.io import read_embedding_manifests
+from fauna_rag_scraper.embeddings.models import EmbeddingManifest
+from fauna_rag_scraper.embeddings.service import EmbeddingService
 from fauna_rag_scraper.extraction.io import read_extraction_manifests
 from fauna_rag_scraper.extraction.models import ExtractionManifest
 from fauna_rag_scraper.extraction.service import ExtractionService
+from fauna_rag_scraper.indexing.io import write_knowledge_index_manifest
+from fauna_rag_scraper.indexing.service import KnowledgeIndexService
 from fauna_rag_scraper.jsonl import write_documents_atomic, write_models_atomic
 from fauna_rag_scraper.logging import configure_logging, log_event
 from fauna_rag_scraper.models import DiscoveredDocument
@@ -142,6 +147,62 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="remove somente o progresso local e recria os chunks desde a primeira página",
     )
+
+    embed = subparsers.add_parser(
+        "embed",
+        help="gera embeddings incrementais dos chunks usando Vertex AI",
+    )
+    embed.add_argument(
+        "--input",
+        type=Path,
+        default=Path("data/manifests/documents-chunked.jsonl"),
+        help="snapshot JSONL produzido por chunk",
+    )
+    embed.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/manifests/documents-embedded.jsonl"),
+        help="snapshot local dos manifestos de embeddings",
+    )
+    embed.add_argument(
+        "--document-id",
+        dest="document_ids",
+        action="append",
+        help="limita a execução a um document_id; pode ser repetido",
+    )
+    embed.add_argument(
+        "--force",
+        action="store_true",
+        help="remove somente o progresso local e gera os embeddings novamente",
+    )
+
+    index = subparsers.add_parser(
+        "index",
+        help="constrói e publica o índice FAISS versionado do corpus",
+    )
+    index.add_argument(
+        "--input",
+        type=Path,
+        default=Path("data/manifests/documents-embedded.jsonl"),
+        help="snapshot JSONL produzido por embed",
+    )
+    index.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/manifests/knowledge-index.json"),
+        help="snapshot JSON do manifesto do índice",
+    )
+    index.add_argument(
+        "--document-id",
+        dest="document_ids",
+        action="append",
+        help="limita o corpus a um document_id; pode ser repetido",
+    )
+    index.add_argument(
+        "--force",
+        action="store_true",
+        help="remove somente o build local e reconstrói o mesmo índice versionado",
+    )
     return parser
 
 
@@ -160,6 +221,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_extraction(args, settings, logger)
         if args.command == "chunk":
             return _run_chunking(args, settings, logger)
+        if args.command == "embed":
+            return _run_embedding(args, settings, logger)
+        if args.command == "index":
+            return _run_indexing(args, settings, logger)
         raise ConfigurationError(f"comando desconhecido: {args.command}")
     except KeyboardInterrupt:
         log_event(logger, logging.WARNING, "run_interrupted")
@@ -404,6 +469,107 @@ def _run_chunking(
     return 0
 
 
+def _run_embedding(
+    args: argparse.Namespace,
+    settings: ScraperSettings,
+    logger: logging.Logger,
+) -> int:
+    chunks = read_chunking_manifests(args.input)
+    chunks = _filter_chunking_manifests(chunks, args.document_ids)
+    if not chunks:
+        raise InputDataError("nenhum documento selecionado para embeddings")
+    previous_snapshot = (
+        read_embedding_manifests(args.output, missing_ok=True) if args.document_ids else []
+    )
+    storage = create_artifact_storage(settings)
+    result = asyncio.run(
+        EmbeddingService(
+            settings=settings,
+            storage=storage,
+            logger=logger,
+        ).run(chunks, force=bool(args.force))
+    )
+    if result.failed_count > 0 or len(result.manifests) != len(chunks):
+        log_event(
+            logger,
+            logging.ERROR,
+            "embedding_run_failed",
+            attempted_count=result.attempted_count,
+            embedded_count=result.embedded_count,
+            resumed_count=result.resumed_count,
+            unchanged_count=result.unchanged_count,
+            failed_count=result.failed_count,
+        )
+        return 1
+
+    manifests = (
+        _merge_embedding_manifests(previous_snapshot, result.manifests)
+        if args.document_ids
+        else result.manifests
+    )
+    write_models_atomic(args.output, manifests)
+    log_event(
+        logger,
+        logging.INFO,
+        "embedding_run_completed",
+        attempted_count=result.attempted_count,
+        embedded_count=result.embedded_count,
+        resumed_count=result.resumed_count,
+        unchanged_count=result.unchanged_count,
+        embedded_chunks=result.embedded_chunks,
+        resumed_chunks=result.resumed_chunks,
+        request_count=result.request_count,
+        input_token_count=result.input_token_count,
+        input_character_count=result.input_character_count,
+        manifest_count=len(manifests),
+        output=str(args.output),
+    )
+    return 0
+
+
+def _run_indexing(
+    args: argparse.Namespace,
+    settings: ScraperSettings,
+    logger: logging.Logger,
+) -> int:
+    embeddings = read_embedding_manifests(args.input)
+    embeddings = _filter_embedding_manifests(embeddings, args.document_ids)
+    if not embeddings:
+        raise InputDataError("nenhum documento selecionado para indexação")
+    storage = create_artifact_storage(settings)
+    result = asyncio.run(
+        KnowledgeIndexService(
+            settings=settings,
+            storage=storage,
+            logger=logger,
+        ).run(embeddings, force=bool(args.force))
+    )
+    if result.failed or result.manifest is None:
+        log_event(
+            logger,
+            logging.ERROR,
+            "knowledge_index_run_failed",
+            document_count=len(embeddings),
+            error_code=result.error_code,
+        )
+        return 1
+
+    write_knowledge_index_manifest(args.output, result.manifest)
+    log_event(
+        logger,
+        logging.INFO,
+        "knowledge_index_run_completed",
+        corpus_version=result.manifest.corpus_version,
+        index_version=result.manifest.index_version,
+        document_count=result.manifest.document_count,
+        chunk_count=result.manifest.chunk_count,
+        built=result.built,
+        unchanged=result.unchanged,
+        output=str(args.output),
+    )
+    return 0
+
+
 def _filter_documents(
     documents: list[DiscoveredDocument],
     selected_ids: list[str] | None,
@@ -472,6 +638,43 @@ def _merge_chunking_manifests(
     by_id = {manifest.document_id: manifest for manifest in previous}
     by_id.update({manifest.document_id: manifest for manifest in current})
     return tuple(by_id[document_id] for document_id in sorted(by_id))
+
+
+def _filter_chunking_manifests(
+    manifests: list[ChunkingManifest],
+    selected_ids: list[str] | None,
+) -> list[ChunkingManifest]:
+    if not selected_ids:
+        return manifests
+    selected = set(selected_ids)
+    available = {manifest.document_id for manifest in manifests}
+    missing = sorted(selected - available)
+    if missing:
+        raise InputDataError(f"document_id não encontrado: {', '.join(missing)}")
+    return [manifest for manifest in manifests if manifest.document_id in selected]
+
+
+def _merge_embedding_manifests(
+    previous: list[EmbeddingManifest],
+    current: tuple[EmbeddingManifest, ...],
+) -> tuple[EmbeddingManifest, ...]:
+    by_id = {manifest.document_id: manifest for manifest in previous}
+    by_id.update({manifest.document_id: manifest for manifest in current})
+    return tuple(by_id[document_id] for document_id in sorted(by_id))
+
+
+def _filter_embedding_manifests(
+    manifests: list[EmbeddingManifest],
+    selected_ids: list[str] | None,
+) -> list[EmbeddingManifest]:
+    if not selected_ids:
+        return manifests
+    selected = set(selected_ids)
+    available = {manifest.document_id for manifest in manifests}
+    missing = sorted(selected - available)
+    if missing:
+        raise InputDataError(f"document_id não encontrado: {', '.join(missing)}")
+    return [manifest for manifest in manifests if manifest.document_id in selected]
 
 
 def run() -> None:

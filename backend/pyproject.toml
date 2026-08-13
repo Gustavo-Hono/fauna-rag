@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fauna-rag-api"
+version = "0.1.0"
+description = "API de retrieval do FaunaRAG Brasil"
+requires-python = ">=3.12"
+dependencies = [
+    "faiss-cpu>=1.14.3,<2",
+    "fastapi>=0.116,<1",
+    "fauna-rag-scraper",
+    "numpy>=2.0,<3",
+    "pydantic>=2.11,<3",
+    "pydantic-settings>=2.8,<3",
+    "uvicorn>=0.35,<1",
+]
+
+[project.scripts]
+fauna-rag-api = "fauna_rag_api.main:run"
+
+[tool.uv.sources]
+fauna-rag-scraper = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fauna_rag_api"]
